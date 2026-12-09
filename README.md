@@ -1,9 +1,15 @@
 # StageLock — Full-Stack Concert Seat Booking Platform
 
-A full-stack, light-theme concert ticket booking web application featuring **Gmail (`@gmail.com`) + password authentication** persisted in **SQLite**, **multi-concert browsing & seat maps**, **My Tickets**, **About Us**, **Support**, **all-or-nothing atomic seat holds**, **automatic TTL expiration**, **idempotent payments**, and **real-time Server-Sent Events (SSE)**.
-
 - **GitHub Repository:** https://github.com/Samarth310/Tech-Ahir-
 - **Live Demo (GitHub Pages):** https://samarth310.github.io/Tech-Ahir-/
+
+## About StageLock
+
+**StageLock** is a full-stack concert box-office web application built to handle high-demand ticket drops without race conditions, double-bookings, or failed-hold overcharges.
+
+- **What It Solves:** When thousands of fans click the best seats at the exact same moment, StageLock enforces atomic seat locks, automatic hold timers that release unpaid seats back on sale, and idempotent payment verification so nobody pays for a seat they don't receive.
+- **Full-Stack Features:** Gmail (`@gmail.com`) registration & login with salted `scrypt` password hashing, 4 multi-city concert tours, interactive tiered seat maps, real-time SSE updates across tabs, **My Tickets** e-ticket history, **About Us**, **Support**, and a built-in **50-Buyer Concurrency Race Lab**.
+- **Tech Stack:** Node.js (`>= 20`), MongoDB Atlas (`mongodb` driver) with local SQLite (`node:sqlite`) fallback, Server-Sent Events (SSE), vanilla HTML/CSS/JS light-theme frontend, and automated `node:test` concurrency suite.
 
 
 

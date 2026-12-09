@@ -317,40 +317,40 @@
         <div class="page-header">
           <div>
             <h1>About StageLock</h1>
-            <p class="subtitle">Fair, high-concurrency concert ticketing engineered from first principles.</p>
+            <p class="subtitle">Official box-office ticketing engineered for fair, instant concert bookings.</p>
           </div>
+          <a href="#/concerts" class="btn btn-primary">Explore Shows</a>
         </div>
 
         <div class="info-grid">
           <div class="card">
-            <h2>Why We Built StageLock</h2>
+            <h2>Our Mission &amp; Tours</h2>
             <p class="muted">
-              Popular concerts draw tens or hundreds of thousands of fans in the exact same minute.
-              Traditional booking apps suffer from race conditions—two fans checking out the same VIP
-              seat, or payment gateways charging buyers whose reservation timed out.
+              StageLock partners with premier venues across <strong>Mumbai, Bengaluru, Goa, and New Delhi</strong>
+              to give fans transparent, real-time seat selection for arena tours, symphonies, and festivals.
             </p>
             <p class="muted">
-              StageLock enforces strict transactional ownership: seats are locked atomically, timers
-              auto-expire back to inventory, and every checkout is idempotent.
+              Every seat map updates live as fans reserve and confirm passes—eliminating double-sold
+              seats and surprise checkout errors during high-demand ticket drops.
             </p>
           </div>
 
           <div class="card">
-            <h2>Core Engineering Guarantees</h2>
+            <h2>Fan Protection Guarantees</h2>
             <ul class="feature-list">
-              <li><strong>Zero Double-Selling:</strong> Atomic all-or-nothing multi-seat locks inside ACID database transactions.</li>
-              <li><strong>Self-Expiring Holds:</strong> Both lazy checks on read/write and a 250ms background sweeper release unpaid holds automatically.</li>
-              <li><strong>Zero Unfair Charges:</strong> Expired holds are rejected (`410 Gone`) before payment capture; retries use `idempotencyKey`.</li>
-              <li><strong>Real-Time Sync:</strong> Live seat availability streamed via Server-Sent Events (SSE).</li>
+              <li><strong>Exclusive Seat Locks:</strong> Your selected seats are reserved atomically while you check out.</li>
+              <li><strong>Automatic Hold Release:</strong> Unpaid holds expire automatically and return seats fairly to the map.</li>
+              <li><strong>Zero Overcharge Promise:</strong> Expired holds are rejected before billing, and payment retries never double-charge.</li>
+              <li><strong>Live Sync:</strong> Real-time seat status updates streamed across every connected buyer.</li>
             </ul>
           </div>
 
           <div class="card">
-            <h2>Database &amp; Auth Architecture</h2>
+            <h2>Account &amp; Database Platform</h2>
             <p class="muted">
-              User accounts (`@gmail.com` + salted `scrypt` password hashes), session tokens, multi-concert
-              inventories, holds, bookings, and support tickets are persisted in SQLite (`data/stagelock.db`),
-              with `.env` (`DATABASE_URL`) ready for external Postgres/cloud database connections.
+              Verified <strong>@gmail.com</strong> accounts (salted <code>scrypt</code> password hashes), active
+              sessions, multi-concert seat inventories, confirmed e-tickets, and support requests are backed
+              by <strong>MongoDB Atlas</strong> (with built-in SQLite fallback for local offline runs).
             </p>
             <div id="db-status-box" class="db-pill-box">Loading database info...</div>
           </div>
