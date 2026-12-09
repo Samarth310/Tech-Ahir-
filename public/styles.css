@@ -64,7 +64,7 @@ a:hover {
 .brand-link {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   color: var(--text);
   text-decoration: none;
 }
@@ -73,20 +73,34 @@ a:hover {
   text-decoration: none;
 }
 
-.brand-badge {
-  padding: 7px 11px;
-  border-radius: 9px;
-  background: linear-gradient(135deg, #4f46e5, #db2777);
-  font-weight: 800;
-  font-size: 0.74rem;
-  letter-spacing: 0.12em;
-  color: #ffffff;
-  box-shadow: 0 4px 12px rgba(79, 70, 229, 0.25);
+.brand-logo {
+  display: block;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  box-shadow: 0 4px 14px rgba(79, 70, 229, 0.25);
+  flex-shrink: 0;
+}
+
+.brand-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
 }
 
 .brand-name {
+  font-weight: 800;
+  font-size: 1.08rem;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.brand-tagline {
+  font-size: 0.68rem;
   font-weight: 700;
-  font-size: 0.98rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
 }
 
 .nav-links {
