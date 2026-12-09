@@ -1,6 +1,7 @@
 # StageLock — Full-Stack Concert Seat Booking Platform
 
 - **GitHub Repository:** https://github.com/Samarth310/Tech-Ahir-
+- **Localhost Server:** http://localhost:3000 (after running `npm start`)
 
 ## About StageLock
 
