@@ -16,7 +16,6 @@
   };
 
   const els = {
-    modePill: document.getElementById('mode-pill'),
     authGuest: document.getElementById('auth-guest'),
     authUser: document.getElementById('auth-user'),
     navUserName: document.getElementById('nav-user-name'),
@@ -831,16 +830,9 @@
       const health = await res.json();
       state.mode = 'live';
       state.databaseInfo = health.database;
-      els.modePill.textContent =
-        health.database && health.database.driver === 'mongodb-atlas'
-          ? 'MONGODB ATLAS · LIVE SSE'
-          : 'LIVE SQLITE · SSE SYNC';
-      els.modePill.className = 'pill pill-live';
     } catch {
       state.mode = 'browser';
       state.browserEngine = new window.BrowserBookingEngine((snap) => applySnapshot(snap));
-      els.modePill.textContent = 'STATIC DEMO MODE';
-      els.modePill.className = 'pill pill-demo';
     }
 
     const me = await apiRequest('/api/auth/me');
