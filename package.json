@@ -19,5 +19,8 @@
   "license": "MIT",
   "engines": {
     "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "mongodb": "^7.10.0"
   }
 }

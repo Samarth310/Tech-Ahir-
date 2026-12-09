@@ -293,4 +293,5 @@ function seedConcertsIfMissing(db) {
 module.exports = {
   createDatabase,
   DEFAULT_CONCERTS,
+  loadDotEnv,
 };

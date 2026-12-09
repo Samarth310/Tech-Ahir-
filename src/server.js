@@ -1,9 +1,10 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const { createDatabase } = require('./db');
+const { createDatabase, loadDotEnv } = require('./db');
 const { AuthService, SESSION_TTL_MS } = require('./auth-service');
 const { BookingEngine, BookingError, DEFAULT_CONCERT_ID } = require('./booking-engine');
+const { MongoStore } = require('./mongo-store');
 
 const SESSION_COOKIE = 'stagelock_sid';
 
@@ -72,29 +73,55 @@ function makeSessionCookie(token, maxAgeSec) {
 }
 
 function createAppServer(options = {}) {
-  const publicDir = options.publicDir || path.join(__dirname, '..', 'public');
-  const { db, getDatabaseStatus } = createDatabase({ dbPath: options.dbPath });
-  const auth = new AuthService(db, { now: options.now });
+  const rootDir = options.rootDir || path.join(__dirname, '..');
+  const publicDir = options.publicDir || path.join(rootDir, 'public');
+  loadDotEnv(rootDir);
 
   const sseClients = new Set();
-
-  const engine = new BookingEngine({
-    db,
-    getDatabaseStatus,
-    now: options.now,
-    onChange: (event) => {
-      const payload = `event: state\ndata: ${JSON.stringify(event)}\n\n`;
-      for (const client of sseClients) {
-        if (!client.res.writableEnded && client.concertId === event.concertId) {
-          client.res.write(payload);
-        }
+  const broadcastChange = (event) => {
+    const payload = `event: state\ndata: ${JSON.stringify(event)}\n\n`;
+    for (const client of sseClients) {
+      if (!client.res.writableEnded && client.concertId === event.concertId) {
+        client.res.write(payload);
       }
-    },
-  });
+    }
+  };
 
-  const sweepIntervalMs = options.sweepIntervalMs || 250;
+  const mongoUri = options.mongoUri || (options.dbPath === ':memory:' ? '' : process.env.DATABASE_URL || '');
+  const useMongo = /^mongodb(\+srv)?:\/\//i.test(mongoUri.trim());
+
+  let db = null;
+  let auth = null;
+  let engine = null;
+  let getDatabaseStatus = null;
+  let readyPromise = Promise.resolve();
+
+  if (useMongo) {
+    const mongo = new MongoStore({
+      uri: mongoUri,
+      now: options.now,
+      onChange: broadcastChange,
+    });
+    auth = mongo;
+    engine = mongo;
+    getDatabaseStatus = () => mongo.getDatabaseStatus();
+    readyPromise = mongo.connect();
+  } else {
+    const sqlite = createDatabase({ dbPath: options.dbPath, rootDir });
+    db = sqlite.db;
+    getDatabaseStatus = sqlite.getDatabaseStatus;
+    auth = new AuthService(db, { now: options.now });
+    engine = new BookingEngine({
+      db,
+      getDatabaseStatus,
+      now: options.now,
+      onChange: broadcastChange,
+    });
+  }
+
+  const sweepIntervalMs = options.sweepIntervalMs || (useMongo ? 1000 : 250);
   const sweepTimer = setInterval(() => {
-    engine.sweepExpired();
+    Promise.resolve(engine.sweepExpired()).catch(() => {});
   }, sweepIntervalMs);
   sweepTimer.unref();
 
@@ -107,15 +134,15 @@ function createAppServer(options = {}) {
   }, 15_000);
   heartbeatTimer.unref();
 
-  function getSessionUser(req) {
+  async function getSessionUser(req) {
     const cookies = parseCookies(req.headers.cookie);
     const token = cookies[SESSION_COOKIE];
     if (!token) return { user: null, token: null };
-    return { user: auth.getUserByToken(token), token };
+    return { user: await auth.getUserByToken(token), token };
   }
 
-  function requireUser(req) {
-    const { user } = getSessionUser(req);
+  async function requireUser(req) {
+    const { user } = await getSessionUser(req);
     if (!user) {
       throw new BookingError(
         401,
@@ -159,8 +186,10 @@ function createAppServer(options = {}) {
     const pathname = url.pathname;
 
     try {
+      await readyPromise;
+
       if (req.method === 'GET' && pathname === '/api/health') {
-        const invariants = engine.verifyInvariants();
+        const invariants = await engine.verifyInvariants();
         sendJson(res, invariants.ok ? 200 : 500, {
           ok: invariants.ok,
           database: getDatabaseStatus(),
@@ -171,16 +200,15 @@ function createAppServer(options = {}) {
         return;
       }
 
-      // Auth Routes
       if (req.method === 'GET' && pathname === '/api/auth/me') {
-        const { user } = getSessionUser(req);
+        const { user } = await getSessionUser(req);
         sendJson(res, 200, { user, database: getDatabaseStatus() });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/auth/register') {
         const body = await readJsonBody(req);
-        const { user, session } = auth.register({
+        const { user, session } = await auth.register({
           name: body.name,
           email: body.email,
           password: body.password,
@@ -196,7 +224,7 @@ function createAppServer(options = {}) {
 
       if (req.method === 'POST' && pathname === '/api/auth/login') {
         const body = await readJsonBody(req);
-        const { user, session } = auth.login({
+        const { user, session } = await auth.login({
           email: body.email,
           password: body.password,
         });
@@ -210,16 +238,15 @@ function createAppServer(options = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/api/auth/logout') {
-        const { token } = getSessionUser(req);
-        auth.logout(token);
+        const { token } = await getSessionUser(req);
+        await auth.logout(token);
         sendJson(res, 200, { ok: true }, { 'Set-Cookie': makeSessionCookie('', 0) });
         return;
       }
 
-      // Concerts & Live State
       if (req.method === 'GET' && pathname === '/api/concerts') {
         sendJson(res, 200, {
-          concerts: engine.listConcerts(),
+          concerts: await engine.listConcerts(),
           serverTime: engine.now(),
         });
         return;
@@ -227,13 +254,13 @@ function createAppServer(options = {}) {
 
       if (req.method === 'GET' && pathname === '/api/state') {
         const concertId = url.searchParams.get('concertId') || DEFAULT_CONCERT_ID;
-        sendJson(res, 200, engine.getSnapshot(concertId));
+        sendJson(res, 200, await engine.getSnapshot(concertId));
         return;
       }
 
       if (req.method === 'GET' && pathname === '/api/events') {
         const concertId = url.searchParams.get('concertId') || DEFAULT_CONCERT_ID;
-        const snapshot = engine.getSnapshot(concertId);
+        const snapshot = await engine.getSnapshot(concertId);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache, no-transform',
@@ -254,11 +281,10 @@ function createAppServer(options = {}) {
         return;
       }
 
-      // Protected Booking Endpoints (require Gmail account login)
       if (req.method === 'POST' && pathname === '/api/holds') {
-        const user = requireUser(req);
+        const user = await requireUser(req);
         const body = await readJsonBody(req);
-        const hold = engine.createHold({
+        const hold = await engine.createHold({
           concertId: body.concertId || DEFAULT_CONCERT_ID,
           seatIds: body.seatIds,
           userId: user.id,
@@ -270,17 +296,17 @@ function createAppServer(options = {}) {
       }
 
       if (req.method === 'DELETE' && pathname.startsWith('/api/holds/')) {
-        const user = requireUser(req);
+        const user = await requireUser(req);
         const holdId = decodeURIComponent(pathname.slice('/api/holds/'.length));
-        const hold = engine.releaseHold({ holdId, userId: user.id });
+        const hold = await engine.releaseHold({ holdId, userId: user.id });
         sendJson(res, 200, { hold, serverTime: engine.now() });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/payments') {
-        const user = requireUser(req);
+        const user = await requireUser(req);
         const body = await readJsonBody(req);
-        const receipt = engine.payHold({
+        const receipt = await engine.payHold({
           holdId: body.holdId,
           userId: user.id,
           idempotencyKey: body.idempotencyKey,
@@ -295,19 +321,19 @@ function createAppServer(options = {}) {
       }
 
       if (req.method === 'GET' && pathname === '/api/my-tickets') {
-        const user = requireUser(req);
+        const user = await requireUser(req);
         sendJson(res, 200, {
-          ...engine.getUserTickets(user.id),
+          ...(await engine.getUserTickets(user.id)),
           serverTime: engine.now(),
         });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/race') {
-        requireUser(req);
+        await requireUser(req);
         const body = await readJsonBody(req);
         const concertId = body.concertId || DEFAULT_CONCERT_ID;
-        const snapshot = engine.getSnapshot(concertId);
+        const snapshot = await engine.getSnapshot(concertId);
         let targetSeatId = body.seatId;
         if (!targetSeatId || targetSeatId === 'AUTO') {
           const firstAvail = snapshot.seats.find((s) => s.status === 'AVAILABLE');
@@ -319,26 +345,27 @@ function createAppServer(options = {}) {
 
         const racers = Array.from({ length: 50 }, (_, idx) => {
           const num = String(idx + 1).padStart(2, '0');
-          return Promise.resolve().then(() => {
-            try {
-              const hold = engine.createHold({
+          return Promise.resolve()
+            .then(() =>
+              engine.createHold({
                 concertId,
                 seatIds: [targetSeatId],
                 userId: `sim_fan_${num}@gmail.com`,
                 userLabel: `Fan-${num} (sim)`,
                 ttlMs: body.ttlMs || 15_000,
-              });
-              return { ok: true, racerName: `Fan-${num}`, hold };
-            } catch (err) {
-              return { ok: false, racerName: `Fan-${num}`, error: err.message };
-            }
-          });
+                recordConflictAudit: false,
+              })
+            )
+            .then(
+              (hold) => ({ ok: true, racerName: `Fan-${num}`, hold }),
+              (err) => ({ ok: false, racerName: `Fan-${num}`, error: err.message })
+            );
         });
 
         const outcomes = await Promise.all(racers);
         const winners = outcomes.filter((o) => o.ok);
         const blocked = outcomes.filter((o) => !o.ok);
-        const invariants = engine.verifyInvariants(concertId);
+        const invariants = await engine.verifyInvariants(concertId);
 
         sendJson(res, 200, {
           concertId,
@@ -349,24 +376,24 @@ function createAppServer(options = {}) {
           blockedCount: blocked.length,
           doubleBookings: Math.max(0, winners.length - 1),
           invariants,
-          snapshot: engine.getSnapshot(concertId),
+          snapshot: await engine.getSnapshot(concertId),
         });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/reset') {
-        requireUser(req);
+        await requireUser(req);
         const body = await readJsonBody(req);
         const concertId = body.concertId || DEFAULT_CONCERT_ID;
-        const snapshot = engine.resetArena(concertId);
+        const snapshot = await engine.resetArena(concertId);
         sendJson(res, 200, snapshot);
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/support') {
-        const { user } = getSessionUser(req);
+        const { user } = await getSessionUser(req);
         const body = await readJsonBody(req);
-        const saved = engine.saveSupportMessage({
+        const saved = await engine.saveSupportMessage({
           userId: user ? user.id : null,
           name: body.name || (user ? user.name : ''),
           email: body.email || (user ? user.email : ''),
@@ -409,18 +436,35 @@ function createAppServer(options = {}) {
       }
     }
     sseClients.clear();
-    db.close();
+    if (useMongo) {
+      engine.close().catch(() => {});
+    } else if (db) {
+      db.close();
+    }
+    if (typeof server.closeAllConnections === 'function') {
+      server.closeAllConnections();
+    }
   });
 
-  return { server, engine, auth, db, getDatabaseStatus };
+  return { server, engine, auth, db, ready: readyPromise, getDatabaseStatus };
 }
 
 if (require.main === module) {
   const port = Number(process.env.PORT) || 3000;
-  const { server } = createAppServer();
-  server.listen(port, () => {
-    console.log(`StageLock Concert Booking app listening at http://localhost:${port}`);
-  });
+  const { server, ready, getDatabaseStatus } = createAppServer();
+  ready
+    .then(() => {
+      server.listen(port, () => {
+        const dbInfo = getDatabaseStatus();
+        console.log(
+          `StageLock Concert Booking app listening at http://localhost:${port} (DB: ${dbInfo.driver} -> ${dbInfo.storagePath})`
+        );
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to connect database:', err);
+      process.exit(1);
+    });
 }
 
 module.exports = { createAppServer };

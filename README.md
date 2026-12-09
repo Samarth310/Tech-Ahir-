@@ -5,7 +5,7 @@ A full-stack, light-theme concert ticket booking web application featuring **Gma
 - **GitHub Repository:** https://github.com/Samarth310/Tech-Ahir-
 - **Live Demo (GitHub Pages):** https://samarth310.github.io/Tech-Ahir-/
 
-> **Live Demo vs Local Full-Stack Mode:** GitHub Pages serves static assets only, so opening the live demo URL automatically runs the in-browser demo adapter (`public/engine-browser.js` + `localStorage`). Running `npm start` locally runs the full Node.js + SQLite backend (`data/stagelock.db`) with `scrypt` password hashing, HTTP-only session cookies, and multi-tab SSE sync.
+
 
 ---
 
@@ -31,29 +31,33 @@ A full-stack, light-theme concert ticket booking web application featuring **Gma
 
 ---
 
-## Connecting Your Own External Database Later
+## Connecting MongoDB Atlas or Local SQLite
 
-By default, the server uses Node's built-in ACID **SQLite** database stored at `./data/stagelock.db`.
-To configure your own external database URL later:
+- **MongoDB Atlas (Primary when `DATABASE_URL` is set):** Implemented in [src/mongo-store.js](src/mongo-store.js) using atomic `findOneAndUpdate` single-seat CAS + locked multi-seat updates across `users`, `sessions`, `concerts`, `seats`, `holds`, `bookings`, `idempotency_keys`, `audit_log`, and `support_messages`.
+- **SQLite Fallback (When `DATABASE_URL` is unset):** Uses Node's built-in ACID SQLite database at `./data/stagelock.db`.
 
-1. Copy `.env.example` to `.env`:
+To run with MongoDB Atlas locally:
+1. Copy `.env.example` to `.env` (keep `.env` private; it is gitignored):
    ```bash
    cp .env.example .env
    ```
-2. Add your database connection URI (`DATABASE_URL=...`) in `.env` and wire the external driver in [src/db.js](src/db.js).
+2. Set `DATABASE_URL=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/stagelock?retryWrites=true&w=majority` inside `.env`.
 
 ---
 
 ## Running Locally
 
-**Requirements:** Node.js `>= 20.0.0` (built-in `node:sqlite`, zero external `npm` dependencies).
+**Requirements:** Node.js `>= 20.0.0`
 
 ```bash
-# 1. Start the full-stack server
+# 1. Install dependencies (mongodb driver)
+npm install
+
+# 2. Start the full-stack server
 npm start
 # Open http://localhost:3000
 
-# 2. Run automated auth, DB, and concurrency tests
+# 3. Run automated auth, DB, and concurrency tests
 npm test
 ```
 

@@ -831,7 +831,10 @@
       const health = await res.json();
       state.mode = 'live';
       state.databaseInfo = health.database;
-      els.modePill.textContent = 'LIVE DB · SSE SYNC';
+      els.modePill.textContent =
+        health.database && health.database.driver === 'mongodb-atlas'
+          ? 'MONGODB ATLAS · LIVE SSE'
+          : 'LIVE SQLITE · SSE SYNC';
       els.modePill.className = 'pill pill-live';
     } catch {
       state.mode = 'browser';
