@@ -1,0 +1,23 @@
+{
+  "name": "tech-ahir-concert-seat-booking",
+  "version": "1.0.0",
+  "description": "High-concurrency concert seat booking service with atomic holds, automatic TTL expiration, idempotent payments, live SSE updates, and a static GitHub Pages demo mode.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "keywords": [
+    "concert",
+    "seat-booking",
+    "concurrency",
+    "locking",
+    "idempotency",
+    "sse"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

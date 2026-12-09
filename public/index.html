@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>StageLock — Concert Seat Booking</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand-block">
+          <div class="brand-badge">STAGELOCK</div>
+          <div>
+            <h1 id="event-title">Aether Echo — World Tour Finale</h1>
+            <p id="event-subtitle" class="subtitle">Midnight Arena, Mumbai · Sat, Dec 19 · 8:00 PM IST</p>
+          </div>
+        </div>
+
+        <div class="status-pills">
+          <span id="mode-pill" class="pill pill-live">Connecting...</span>
+          <div class="stat-group">
+            <div class="stat-chip">
+              <span class="stat-label">Available</span>
+              <strong id="count-available">130</strong>
+            </div>
+            <div class="stat-chip">
+              <span class="stat-label">Held</span>
+              <strong id="count-held" class="text-amber">0</strong>
+            </div>
+            <div class="stat-chip">
+              <span class="stat-label">Sold</span>
+              <strong id="count-sold" class="text-rose">0</strong>
+            </div>
+            <div class="stat-chip">
+              <span class="stat-label">Revenue</span>
+              <strong id="count-revenue" class="text-emerald">$0</strong>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <section class="control-bar">
+        <div class="control-group">
+          <span class="control-label">Active Buyer</span>
+          <div class="buyer-pills" id="buyer-pills">
+            <button type="button" class="buyer-btn active" data-buyer="Samarth">Samarth</button>
+            <button type="button" class="buyer-btn" data-buyer="Alex">Alex</button>
+            <button type="button" class="buyer-btn" data-buyer="Priya">Priya</button>
+            <button type="button" class="buyer-btn" data-buyer="Riya">Riya</button>
+          </div>
+          <input
+            id="custom-buyer-input"
+            type="text"
+            maxlength="24"
+            placeholder="Custom buyer..."
+            aria-label="Custom buyer name"
+          />
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">Hold TTL</span>
+          <select id="ttl-select" aria-label="Hold duration">
+            <option value="15000" selected>15s (Fast Expiry Demo)</option>
+            <option value="45000">45s (Quick Checkout)</option>
+            <option value="120000">120s (Standard 2m)</option>
+          </select>
+          <button type="button" id="reset-btn" class="btn btn-ghost">Reset Arena</button>
+        </div>
+      </section>
+
+      <div id="toast-banner" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <main class="workspace-grid">
+        <section class="arena-panel">
+          <div class="stage-wrap">
+            <div class="stage-arc">MAIN STAGE · 360° SOUND</div>
+          </div>
+
+          <div class="legend-row">
+            <span class="legend-item"><i class="dot dot-available"></i> Available</span>
+            <span class="legend-item"><i class="dot dot-selected"></i> Selected</span>
+            <span class="legend-item"><i class="dot dot-yours"></i> Held by You</span>
+            <span class="legend-item"><i class="dot dot-other"></i> Held by Others</span>
+            <span class="legend-item"><i class="dot dot-sold"></i> Sold</span>
+          </div>
+
+          <div id="seat-map" class="seat-map" aria-label="Interactive concert seat map"></div>
+        </section>
+
+        <aside class="sidebar">
+          <div class="card">
+            <div class="card-header">
+              <h2>Reservation &amp; Checkout</h2>
+              <span id="buyer-tag" class="tag">Buyer: Samarth</span>
+            </div>
+
+            <div id="selection-view">
+              <p class="muted" id="selection-empty">
+                Click any available seats on the map (up to 8) to lock them exclusively while you pay.
+              </p>
+              <div id="selection-list" class="seat-chip-list"></div>
+              <div id="selection-summary" class="summary-row hidden">
+                <span>Total</span>
+                <strong id="selection-total">$0</strong>
+              </div>
+              <button type="button" id="hold-btn" class="btn btn-primary full-width" disabled>
+                Hold Selected Seats
+              </button>
+            </div>
+
+            <div id="active-hold-view" class="hidden">
+              <div class="hold-banner">
+                <div>
+                  <span class="hold-kicker">EXCLUSIVE HOLD ACTIVE</span>
+                  <div id="hold-seats-label" class="hold-seats"></div>
+                </div>
+                <div class="countdown-box">
+                  <span id="hold-countdown" class="countdown-value">15.0s</span>
+                </div>
+              </div>
+
+              <div class="progress-track">
+                <div id="hold-progress-bar" class="progress-fill"></div>
+              </div>
+
+              <div class="summary-row">
+                <span>Amount Due</span>
+                <strong id="hold-total">$0</strong>
+              </div>
+
+              <div class="payment-options">
+                <label class="control-label" for="payment-method">Payment Method</label>
+                <select id="payment-method">
+                  <option value="card">Visa •••• 4242</option>
+                  <option value="upi">UPI Instant</option>
+                  <option value="wallet">Concert Wallet</option>
+                </select>
+              </div>
+
+              <div class="action-stack">
+                <button type="button" id="pay-btn" class="btn btn-emerald full-width">
+                  Pay &amp; Confirm Booking
+                </button>
+                <div class="action-row">
+                  <button type="button" id="decline-btn" class="btn btn-ghost">Simulate Decline</button>
+                  <button type="button" id="release-btn" class="btn btn-danger-ghost">Release Hold</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="receipt-view" class="receipt-box hidden">
+              <div class="receipt-badge">BOOKING CONFIRMED</div>
+              <h3 id="receipt-id"></h3>
+              <p id="receipt-details" class="muted"></p>
+              <button type="button" id="idempotent-retry-btn" class="btn btn-ghost full-width">
+                Test Idempotent Double-Pay (Same Key)
+              </button>
+              <button type="button" id="new-booking-btn" class="btn btn-primary full-width">
+                Book More Seats
+              </button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Concurrency Race Lab</h2>
+              <span class="tag tag-accent">Atomic Lock Test</span>
+            </div>
+            <p class="muted">
+              Simulate 50 fans clicking the exact same seat at the exact same millisecond. Only 1 can win;
+              49 get <code>409 Conflict</code>.
+            </p>
+            <div class="race-controls">
+              <select id="race-seat-select" aria-label="Target seat for race simulation">
+                <option value="AUTO">Auto-pick Best Available Seat</option>
+              </select>
+              <button type="button" id="race-btn" class="btn btn-amber full-width">
+                Launch 50-Buyer Race
+              </button>
+            </div>
+            <div id="race-results" class="race-results hidden">
+              <div class="race-metric">
+                <span>Seat</span>
+                <strong id="race-target-seat">-</strong>
+              </div>
+              <div class="race-metric">
+                <span>Winner (201)</span>
+                <strong id="race-winner" class="text-emerald">-</strong>
+              </div>
+              <div class="race-metric">
+                <span>Blocked (409)</span>
+                <strong id="race-blocked" class="text-amber">-</strong>
+              </div>
+              <div class="race-metric">
+                <span>Double-Books</span>
+                <strong id="race-double" class="text-emerald">0</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Live Audit Ledger</h2>
+              <span id="invariant-badge" class="tag tag-emerald">Invariants OK</span>
+            </div>
+            <ul id="audit-feed" class="audit-feed"></ul>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <script src="engine-browser.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>
