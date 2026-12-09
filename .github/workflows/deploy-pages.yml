@@ -1,9 +1,7 @@
 name: Deploy Live Demo to GitHub Pages
 
+# Manual trigger: enable Settings -> Pages -> Source: GitHub Actions first, then run from Actions tab
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
