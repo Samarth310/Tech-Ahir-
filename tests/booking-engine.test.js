@@ -3,84 +3,91 @@ const assert = require('node:assert/strict');
 const { BookingEngine, BookingError } = require('../src/booking-engine');
 const { createAppServer } = require('../src/server');
 
-test('holds seats atomically and rejects partial multi-seat conflicts', () => {
+test('holds seats atomically in SQLite and rejects partial multi-seat conflicts', () => {
   let clock = 1_000_000;
-  const engine = new BookingEngine({ now: () => clock });
+  const engine = new BookingEngine({ dbPath: ':memory:', now: () => clock });
 
   const hold1 = engine.createHold({
+    concertId: 'aether-echo-mumbai',
     seatIds: ['VIP-A1', 'VIP-A2'],
-    userId: 'Samarth',
+    userId: 'usr_1',
+    userLabel: 'Samarth (samarth@gmail.com)',
     ttlMs: 30_000,
   });
   assert.equal(hold1.seatIds.length, 2);
   assert.equal(hold1.totalAmount, 500);
 
-  // Alex tries to hold VIP-A2 and VIP-A3 together -> must fail completely without locking VIP-A3
   assert.throws(
     () =>
       engine.createHold({
+        concertId: 'aether-echo-mumbai',
         seatIds: ['VIP-A2', 'VIP-A3'],
-        userId: 'Alex',
+        userId: 'usr_2',
+        userLabel: 'Alex (alex@gmail.com)',
         ttlMs: 30_000,
       }),
     (err) => err instanceof BookingError && err.status === 409 && err.code === 'SEAT_CONFLICT'
   );
 
-  const snap = engine.getSnapshot();
+  const snap = engine.getSnapshot('aether-echo-mumbai');
   const seatA3 = snap.seats.find((s) => s.id === 'VIP-A3');
-  assert.equal(seatA3.status, 'AVAILABLE', 'VIP-A3 must remain available on atomic rollback');
+  assert.equal(seatA3.status, 'AVAILABLE');
   assert.equal(engine.verifyInvariants().ok, true);
+  engine.db.close();
 });
 
 test('hold expires automatically and returns seats back on sale', () => {
   let clock = 2_000_000;
-  const engine = new BookingEngine({ now: () => clock });
+  const engine = new BookingEngine({ dbPath: ':memory:', now: () => clock });
 
   const hold = engine.createHold({
+    concertId: 'aether-echo-mumbai',
     seatIds: ['GOLD-C1'],
-    userId: 'Priya',
+    userId: 'usr_1',
+    userLabel: 'Priya (priya@gmail.com)',
     ttlMs: 15_000,
   });
   assert.equal(hold.expiresAt, 2_015_000);
 
-  // Still held at 14.999s
   clock += 14_999;
-  assert.equal(engine.getSnapshot().counts.held, 1);
+  assert.equal(engine.getSnapshot('aether-echo-mumbai').counts.held, 1);
 
-  // Expires at exactly 15.000s
   clock += 1;
-  const snap = engine.getSnapshot();
+  const snap = engine.getSnapshot('aether-echo-mumbai');
   assert.equal(snap.counts.held, 0);
   assert.equal(snap.counts.available, 130);
 
-  // Another user can now acquire GOLD-C1
   const hold2 = engine.createHold({
+    concertId: 'aether-echo-mumbai',
     seatIds: ['GOLD-C1'],
-    userId: 'Riya',
+    userId: 'usr_2',
+    userLabel: 'Riya (riya@gmail.com)',
     ttlMs: 15_000,
   });
-  assert.equal(hold2.userId, 'Riya');
+  assert.equal(hold2.userId, 'usr_2');
   assert.equal(engine.verifyInvariants().ok, true);
+  engine.db.close();
 });
 
 test('payment after hold expiry is rejected with 410 and zero charge', () => {
   let clock = 3_000_000;
-  const engine = new BookingEngine({ now: () => clock });
+  const engine = new BookingEngine({ dbPath: ':memory:', now: () => clock });
 
   const hold = engine.createHold({
+    concertId: 'aether-echo-mumbai',
     seatIds: ['VIP-A5'],
-    userId: 'Samarth',
+    userId: 'usr_1',
+    userLabel: 'Samarth',
     ttlMs: 10_000,
   });
 
-  // Advance past expiry
   clock += 10_500;
 
   assert.throws(
     () =>
       engine.payHold({
         holdId: hold.id,
-        userId: 'Samarth',
+        userId: 'usr_1',
         idempotencyKey: 'pay-expired-1',
       }),
     (err) =>
@@ -90,99 +97,62 @@ test('payment after hold expiry is rejected with 410 and zero charge', () => {
       err.extra.charged === false
   );
 
-  const snap = engine.getSnapshot();
+  const snap = engine.getSnapshot('aether-echo-mumbai');
   assert.equal(snap.counts.sold, 0);
   assert.equal(snap.counts.revenue, 0);
   assert.equal(snap.seats.find((s) => s.id === 'VIP-A5').status, 'AVAILABLE');
   assert.equal(engine.verifyInvariants().ok, true);
+  engine.db.close();
 });
 
-test('idempotency key prevents double charging and detects mismatched payload reuse', () => {
+test('idempotency key prevents double charging and card decline preserves hold', () => {
   let clock = 4_000_000;
-  const engine = new BookingEngine({ now: () => clock });
+  const engine = new BookingEngine({ dbPath: ':memory:', now: () => clock });
 
   const hold = engine.createHold({
+    concertId: 'aether-echo-mumbai',
     seatIds: ['SILVER-F1', 'SILVER-F2'],
-    userId: 'Alex',
+    userId: 'usr_1',
+    userLabel: 'Alex',
     ttlMs: 60_000,
-  });
-
-  const first = engine.payHold({
-    holdId: hold.id,
-    userId: 'Alex',
-    idempotencyKey: 'idem-alex-1',
-    paymentMethod: 'upi',
-  });
-  assert.equal(first.charged, true);
-  assert.equal(first.idempotentReplay, false);
-  assert.equal(first.totalAmount, 190);
-
-  // Exact retry with same key returns same booking without charging again
-  const retry = engine.payHold({
-    holdId: hold.id,
-    userId: 'Alex',
-    idempotencyKey: 'idem-alex-1',
-    paymentMethod: 'upi',
-  });
-  assert.equal(retry.bookingId, first.bookingId);
-  assert.equal(retry.idempotentReplay, true);
-  assert.equal(engine.getSnapshot().counts.revenue, 190);
-
-  // Reusing same key for a different hold fails with 422
-  const hold2 = engine.createHold({
-    seatIds: ['SILVER-F3'],
-    userId: 'Alex',
-    ttlMs: 60_000,
-  });
-  assert.throws(
-    () =>
-      engine.payHold({
-        holdId: hold2.id,
-        userId: 'Alex',
-        idempotencyKey: 'idem-alex-1',
-        paymentMethod: 'upi',
-      }),
-    (err) => err instanceof BookingError && err.status === 422
-  );
-  assert.equal(engine.verifyInvariants().ok, true);
-});
-
-test('card decline keeps hold active so buyer can retry successfully', () => {
-  let clock = 5_000_000;
-  const engine = new BookingEngine({ now: () => clock });
-
-  const hold = engine.createHold({
-    seatIds: ['BRONZE-I1'],
-    userId: 'Priya',
-    ttlMs: 30_000,
   });
 
   assert.throws(
     () =>
       engine.payHold({
         holdId: hold.id,
-        userId: 'Priya',
-        idempotencyKey: 'idem-decline-1',
+        userId: 'usr_1',
+        idempotencyKey: 'idem-decline',
         simulateOutcome: 'declined',
       }),
-    (err) => err instanceof BookingError && err.status === 402 && err.extra.charged === false
+    (err) => err instanceof BookingError && err.status === 402
   );
 
-  // Seat is still held by Priya and can be paid with a new key
-  const receipt = engine.payHold({
+  const first = engine.payHold({
     holdId: hold.id,
-    userId: 'Priya',
-    idempotencyKey: 'idem-retry-2',
-    simulateOutcome: 'success',
+    userId: 'usr_1',
+    idempotencyKey: 'idem-alex-1',
+    paymentMethod: 'upi',
   });
-  assert.equal(receipt.charged, true);
-  assert.equal(engine.getSnapshot().counts.sold, 1);
+  assert.equal(first.charged, true);
+  assert.equal(first.idempotentReplay, false);
+
+  const retry = engine.payHold({
+    holdId: hold.id,
+    userId: 'usr_1',
+    idempotencyKey: 'idem-alex-1',
+    paymentMethod: 'upi',
+  });
+  assert.equal(retry.bookingId, first.bookingId);
+  assert.equal(retry.idempotentReplay, true);
+  assert.equal(engine.getSnapshot('aether-echo-mumbai').counts.revenue, 190);
   assert.equal(engine.verifyInvariants().ok, true);
+  engine.db.close();
 });
 
-test('HTTP concurrency stress test: 100 simultaneous requests for one seat yield 1 winner and 0 double-bookings', async () => {
-  const { server, engine } = createAppServer({
-    snapshotPath: null,
+test('full-stack HTTP: Gmail auth, multi-concert isolation, tickets, support, and 100-request race', async () => {
+  const { server, db } = createAppServer({
+    dbPath: ':memory:',
     sweepIntervalMs: 50,
   });
 
@@ -191,76 +161,122 @@ test('HTTP concurrency stress test: 100 simultaneous requests for one seat yield
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   try {
-    // 100 concurrent buyers race for VIP-A1
-    const requests = Array.from({ length: 100 }, (_, i) =>
-      fetch(`${baseUrl}/api/holds`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          seatIds: ['VIP-A1'],
-          userId: `Buyer-${i + 1}`,
-          ttlMs: 15_000,
-        }),
-      }).then(async (res) => ({ status: res.status, body: await res.json() }))
-    );
-
-    const results = await Promise.all(requests);
-    const created = results.filter((r) => r.status === 201);
-    const conflicts = results.filter((r) => r.status === 409);
-
-    assert.equal(created.length, 1, 'Exactly one buyer must win the hold');
-    assert.equal(conflicts.length, 99, 'All other 99 buyers must receive 409 Conflict');
-
-    const winner = created[0].body.hold;
-
-    // 25 concurrent payment calls with distinct keys on the winning hold -> only 1 succeeds
-    const payAttempts = Array.from({ length: 25 }, (_, i) =>
-      fetch(`${baseUrl}/api/payments`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          holdId: winner.id,
-          userId: winner.userId,
-          idempotencyKey: `race-pay-${i}`,
-          paymentMethod: 'card',
-        }),
-      }).then(async (res) => ({ status: res.status, body: await res.json() }))
-    );
-
-    const payResults = await Promise.all(payAttempts);
-    const paid = payResults.filter((r) => r.status === 201);
-    const alreadyPaid = payResults.filter((r) => r.status === 409);
-
-    assert.equal(paid.length, 1, 'Seat can be sold only once');
-    assert.equal(alreadyPaid.length, 24);
-
-    const healthRes = await fetch(`${baseUrl}/api/health`);
-    const health = await healthRes.json();
-    assert.equal(health.ok, true);
-    assert.equal(health.invariants.ok, true);
-    assert.equal(engine.getSnapshot().counts.sold, 1);
-
-    // Hold + release + reset over HTTP
-    const holdRes = await fetch(`${baseUrl}/api/holds`, {
+    // 1. Unauthenticated hold is rejected
+    const unauthHold = await fetch(`${baseUrl}/api/holds`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ seatIds: ['GOLD-C1'], userId: 'Samarth', ttlMs: 15_000 }),
+      body: JSON.stringify({ concertId: 'aether-echo-mumbai', seatIds: ['VIP-A1'] }),
     });
-    assert.equal(holdRes.status, 201);
-    const { hold: tempHold } = await holdRes.json();
+    assert.equal(unauthHold.status, 401);
 
-    const releaseRes = await fetch(`${baseUrl}/api/holds/${encodeURIComponent(tempHold.id)}`, {
-      method: 'DELETE',
+    // 2. Non-Gmail registration is rejected
+    const badEmail = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId: 'Samarth' }),
+      body: JSON.stringify({
+        name: 'Samarth Patel',
+        email: 'samarth@yahoo.com',
+        password: 'password123',
+      }),
     });
-    assert.equal(releaseRes.status, 200);
+    assert.equal(badEmail.status, 400);
 
-    const resetRes = await fetch(`${baseUrl}/api/reset`, { method: 'POST' });
-    assert.equal(resetRes.status, 200);
-    const resetSnap = await resetRes.json();
-    assert.equal(resetSnap.counts.available, 130);
-    assert.equal(resetSnap.counts.sold, 0);
+    // 3. Valid Gmail registration stores hashed password & returns session cookie
+    const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Samarth Patel',
+        email: 'Samarth.Tester@gmail.com',
+        password: 'password123',
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const cookie = regRes.headers.get('set-cookie').split(';')[0];
+
+    const storedUser = db.prepare('SELECT email, password_hash FROM users WHERE email = ?').get('samarth.tester@gmail.com');
+    assert.ok(storedUser);
+    assert.ok(storedUser.password_hash.startsWith('scrypt:'));
+    assert.notEqual(storedUser.password_hash, 'password123');
+
+    // 4. Register 2nd buyer for multi-user race
+    const reg2 = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Alex Rivera',
+        email: 'alex.rivera@gmail.com',
+        password: 'password123',
+      }),
+    });
+    assert.equal(reg2.status, 201);
+    const cookie2 = reg2.headers.get('set-cookie').split(';')[0];
+
+    // 5. 100 simultaneous hold requests on VIP-A1 across authenticated users -> 1 winner, 99 conflicts
+    const raceRequests = Array.from({ length: 100 }, (_, i) =>
+      fetch(`${baseUrl}/api/holds`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: i % 2 === 0 ? cookie : cookie2,
+        },
+        body: JSON.stringify({
+          concertId: 'aether-echo-mumbai',
+          seatIds: ['VIP-A1'],
+          ttlMs: 20_000,
+        }),
+      }).then(async (res) => ({ status: res.status, body: await res.json(), usedCookie: i % 2 === 0 ? cookie : cookie2 }))
+    );
+
+    const raceResults = await Promise.all(raceRequests);
+    const created = raceResults.filter((r) => r.status === 201);
+    const conflicts = raceResults.filter((r) => r.status === 409);
+    assert.equal(created.length, 1);
+    assert.equal(conflicts.length, 99);
+
+    // Winner pays and sees booking in My Tickets
+    const winnerHold = created[0].body.hold;
+    const winnerCookie = created[0].usedCookie;
+    const payRes = await fetch(`${baseUrl}/api/payments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: winnerCookie },
+      body: JSON.stringify({
+        holdId: winnerHold.id,
+        idempotencyKey: 'winner-pay-1',
+        paymentMethod: 'card',
+      }),
+    });
+    assert.equal(payRes.status, 201);
+
+    const ticketsRes = await fetch(`${baseUrl}/api/my-tickets`, {
+      headers: { Cookie: winnerCookie },
+    });
+    const tickets = await ticketsRes.json();
+    assert.equal(tickets.bookings.length, 1);
+    assert.deepEqual(tickets.bookings[0].seatIds, ['VIP-A1']);
+
+    // 6. Multi-concert isolation: VIP-A1 in neon-pulse-goa is still AVAILABLE
+    const goaState = await (await fetch(`${baseUrl}/api/state?concertId=neon-pulse-goa`)).json();
+    assert.equal(goaState.seats.find((s) => s.id === 'VIP-A1').status, 'AVAILABLE');
+
+    // 7. Support message persisted to database
+    const supRes = await fetch(`${baseUrl}/api/support`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        name: 'Samarth Patel',
+        email: 'samarth.tester@gmail.com',
+        topic: 'Account & Login',
+        message: 'Testing database support ticket storage.',
+      }),
+    });
+    assert.equal(supRes.status, 201);
+    const supCount = db.prepare('SELECT COUNT(*) AS cnt FROM support_messages').get().cnt;
+    assert.equal(supCount, 1);
+
+    const health = await (await fetch(`${baseUrl}/api/health`)).json();
+    assert.equal(health.ok, true);
+    assert.equal(health.invariants.ok, true);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

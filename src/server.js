@@ -1,7 +1,11 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const { BookingEngine, BookingError } = require('./booking-engine');
+const { createDatabase } = require('./db');
+const { AuthService, SESSION_TTL_MS } = require('./auth-service');
+const { BookingEngine, BookingError, DEFAULT_CONCERT_ID } = require('./booking-engine');
+
+const SESSION_COOKIE = 'stagelock_sid';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -12,11 +16,25 @@ const MIME_TYPES = {
   '.png': 'image/png',
 };
 
-function sendJson(res, statusCode, payload) {
+function parseCookies(headerValue) {
+  const cookies = {};
+  if (!headerValue) return cookies;
+  for (const part of headerValue.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = decodeURIComponent(part.slice(idx + 1).trim());
+    cookies[key] = val;
+  }
+  return cookies;
+}
+
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -49,23 +67,26 @@ function readJsonBody(req) {
   });
 }
 
+function makeSessionCookie(token, maxAgeSec) {
+  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}`;
+}
+
 function createAppServer(options = {}) {
   const publicDir = options.publicDir || path.join(__dirname, '..', 'public');
-  const snapshotPath =
-    options.snapshotPath !== undefined
-      ? options.snapshotPath
-      : path.join(__dirname, '..', 'data', 'arena-state.json');
+  const { db, getDatabaseStatus } = createDatabase({ dbPath: options.dbPath });
+  const auth = new AuthService(db, { now: options.now });
 
   const sseClients = new Set();
 
   const engine = new BookingEngine({
-    snapshotPath,
+    db,
+    getDatabaseStatus,
     now: options.now,
     onChange: (event) => {
       const payload = `event: state\ndata: ${JSON.stringify(event)}\n\n`;
       for (const client of sseClients) {
-        if (!client.writableEnded) {
-          client.write(payload);
+        if (!client.res.writableEnded && client.concertId === event.concertId) {
+          client.res.write(payload);
         }
       }
     },
@@ -79,12 +100,31 @@ function createAppServer(options = {}) {
 
   const heartbeatTimer = setInterval(() => {
     for (const client of sseClients) {
-      if (!client.writableEnded) {
-        client.write(': keepalive\n\n');
+      if (!client.res.writableEnded) {
+        client.res.write(': keepalive\n\n');
       }
     }
   }, 15_000);
   heartbeatTimer.unref();
+
+  function getSessionUser(req) {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[SESSION_COOKIE];
+    if (!token) return { user: null, token: null };
+    return { user: auth.getUserByToken(token), token };
+  }
+
+  function requireUser(req) {
+    const { user } = getSessionUser(req);
+    if (!user) {
+      throw new BookingError(
+        401,
+        'AUTH_REQUIRED',
+        'Please sign in with your Gmail account and password to continue.'
+      );
+    }
+    return user;
+  }
 
   function serveStatic(reqPath, res) {
     const cleanPath = reqPath === '/' ? '/index.html' : reqPath;
@@ -123,6 +163,7 @@ function createAppServer(options = {}) {
         const invariants = engine.verifyInvariants();
         sendJson(res, invariants.ok ? 200 : 500, {
           ok: invariants.ok,
+          database: getDatabaseStatus(),
           invariants,
           serverTime: engine.now(),
           sseClients: sseClients.size,
@@ -130,35 +171,98 @@ function createAppServer(options = {}) {
         return;
       }
 
+      // Auth Routes
+      if (req.method === 'GET' && pathname === '/api/auth/me') {
+        const { user } = getSessionUser(req);
+        sendJson(res, 200, { user, database: getDatabaseStatus() });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/register') {
+        const body = await readJsonBody(req);
+        const { user, session } = auth.register({
+          name: body.name,
+          email: body.email,
+          password: body.password,
+        });
+        sendJson(
+          res,
+          201,
+          { user },
+          { 'Set-Cookie': makeSessionCookie(session.token, Math.floor(SESSION_TTL_MS / 1000)) }
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/login') {
+        const body = await readJsonBody(req);
+        const { user, session } = auth.login({
+          email: body.email,
+          password: body.password,
+        });
+        sendJson(
+          res,
+          200,
+          { user },
+          { 'Set-Cookie': makeSessionCookie(session.token, Math.floor(SESSION_TTL_MS / 1000)) }
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/logout') {
+        const { token } = getSessionUser(req);
+        auth.logout(token);
+        sendJson(res, 200, { ok: true }, { 'Set-Cookie': makeSessionCookie('', 0) });
+        return;
+      }
+
+      // Concerts & Live State
+      if (req.method === 'GET' && pathname === '/api/concerts') {
+        sendJson(res, 200, {
+          concerts: engine.listConcerts(),
+          serverTime: engine.now(),
+        });
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/state') {
-        sendJson(res, 200, engine.getSnapshot());
+        const concertId = url.searchParams.get('concertId') || DEFAULT_CONCERT_ID;
+        sendJson(res, 200, engine.getSnapshot(concertId));
         return;
       }
 
       if (req.method === 'GET' && pathname === '/api/events') {
+        const concertId = url.searchParams.get('concertId') || DEFAULT_CONCERT_ID;
+        const snapshot = engine.getSnapshot(concertId);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
         });
         const initial = {
+          concertId,
           reason: 'connected',
           timestamp: engine.now(),
-          snapshot: engine.getSnapshot(),
+          snapshot,
         };
         res.write(`event: state\ndata: ${JSON.stringify(initial)}\n\n`);
-        sseClients.add(res);
+        const client = { res, concertId };
+        sseClients.add(client);
         req.on('close', () => {
-          sseClients.delete(res);
+          sseClients.delete(client);
         });
         return;
       }
 
+      // Protected Booking Endpoints (require Gmail account login)
       if (req.method === 'POST' && pathname === '/api/holds') {
+        const user = requireUser(req);
         const body = await readJsonBody(req);
         const hold = engine.createHold({
+          concertId: body.concertId || DEFAULT_CONCERT_ID,
           seatIds: body.seatIds,
-          userId: body.userId,
+          userId: user.id,
+          userLabel: `${user.name} (${user.email})`,
           ttlMs: body.ttlMs,
         });
         sendJson(res, 201, { hold, serverTime: engine.now() });
@@ -166,19 +270,19 @@ function createAppServer(options = {}) {
       }
 
       if (req.method === 'DELETE' && pathname.startsWith('/api/holds/')) {
+        const user = requireUser(req);
         const holdId = decodeURIComponent(pathname.slice('/api/holds/'.length));
-        const body = await readJsonBody(req);
-        const userId = url.searchParams.get('userId') || body.userId;
-        const hold = engine.releaseHold({ holdId, userId });
+        const hold = engine.releaseHold({ holdId, userId: user.id });
         sendJson(res, 200, { hold, serverTime: engine.now() });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/payments') {
+        const user = requireUser(req);
         const body = await readJsonBody(req);
         const receipt = engine.payHold({
           holdId: body.holdId,
-          userId: body.userId,
+          userId: user.id,
           idempotencyKey: body.idempotencyKey,
           paymentMethod: body.paymentMethod,
           simulateOutcome: body.simulateOutcome,
@@ -190,9 +294,86 @@ function createAppServer(options = {}) {
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/api/my-tickets') {
+        const user = requireUser(req);
+        sendJson(res, 200, {
+          ...engine.getUserTickets(user.id),
+          serverTime: engine.now(),
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/race') {
+        requireUser(req);
+        const body = await readJsonBody(req);
+        const concertId = body.concertId || DEFAULT_CONCERT_ID;
+        const snapshot = engine.getSnapshot(concertId);
+        let targetSeatId = body.seatId;
+        if (!targetSeatId || targetSeatId === 'AUTO') {
+          const firstAvail = snapshot.seats.find((s) => s.status === 'AVAILABLE');
+          if (!firstAvail) {
+            throw new BookingError(409, 'NO_AVAILABLE_SEATS', 'No available seats left to race.');
+          }
+          targetSeatId = firstAvail.id;
+        }
+
+        const racers = Array.from({ length: 50 }, (_, idx) => {
+          const num = String(idx + 1).padStart(2, '0');
+          return Promise.resolve().then(() => {
+            try {
+              const hold = engine.createHold({
+                concertId,
+                seatIds: [targetSeatId],
+                userId: `sim_fan_${num}@gmail.com`,
+                userLabel: `Fan-${num} (sim)`,
+                ttlMs: body.ttlMs || 15_000,
+              });
+              return { ok: true, racerName: `Fan-${num}`, hold };
+            } catch (err) {
+              return { ok: false, racerName: `Fan-${num}`, error: err.message };
+            }
+          });
+        });
+
+        const outcomes = await Promise.all(racers);
+        const winners = outcomes.filter((o) => o.ok);
+        const blocked = outcomes.filter((o) => !o.ok);
+        const invariants = engine.verifyInvariants(concertId);
+
+        sendJson(res, 200, {
+          concertId,
+          targetSeatId,
+          totalRequests: 50,
+          winnerCount: winners.length,
+          winnerLabel: winners[0] ? winners[0].racerName : null,
+          blockedCount: blocked.length,
+          doubleBookings: Math.max(0, winners.length - 1),
+          invariants,
+          snapshot: engine.getSnapshot(concertId),
+        });
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/reset') {
-        const snapshot = engine.resetArena();
+        requireUser(req);
+        const body = await readJsonBody(req);
+        const concertId = body.concertId || DEFAULT_CONCERT_ID;
+        const snapshot = engine.resetArena(concertId);
         sendJson(res, 200, snapshot);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/support') {
+        const { user } = getSessionUser(req);
+        const body = await readJsonBody(req);
+        const saved = engine.saveSupportMessage({
+          userId: user ? user.id : null,
+          name: body.name || (user ? user.name : ''),
+          email: body.email || (user ? user.email : ''),
+          topic: body.topic,
+          message: body.message,
+        });
+        sendJson(res, 201, { ticket: saved });
         return;
       }
 
@@ -223,21 +404,22 @@ function createAppServer(options = {}) {
     clearInterval(sweepTimer);
     clearInterval(heartbeatTimer);
     for (const client of sseClients) {
-      if (!client.writableEnded) {
-        client.end();
+      if (!client.res.writableEnded) {
+        client.res.end();
       }
     }
     sseClients.clear();
+    db.close();
   });
 
-  return { server, engine };
+  return { server, engine, auth, db, getDatabaseStatus };
 }
 
 if (require.main === module) {
   const port = Number(process.env.PORT) || 3000;
   const { server } = createAppServer();
   server.listen(port, () => {
-    console.log(`Concert Seat Booking server listening at http://localhost:${port}`);
+    console.log(`StageLock Concert Booking app listening at http://localhost:${port}`);
   });
 }
 

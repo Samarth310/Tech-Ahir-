@@ -4,9 +4,9 @@
   "description": "High-concurrency concert seat booking service with atomic holds, automatic TTL expiration, idempotent payments, live SSE updates, and a static GitHub Pages demo mode.",
   "main": "src/server.js",
   "scripts": {
-    "start": "node src/server.js",
-    "dev": "node --watch src/server.js",
-    "test": "node --test tests/*.test.js"
+    "start": "node --no-warnings src/server.js",
+    "dev": "node --no-warnings --watch src/server.js",
+    "test": "node --no-warnings --test tests/*.test.js"
   },
   "keywords": [
     "concert",

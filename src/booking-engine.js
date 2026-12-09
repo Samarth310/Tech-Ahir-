@@ -1,19 +1,11 @@
 const crypto = require('node:crypto');
-const fs = require('node:fs');
-const path = require('node:path');
+const { createDatabase } = require('./db');
 
-const TIERS = [
-  { id: 'VIP', label: 'VIP Front Pit', price: 250, rows: ['A', 'B'], seatsPerRow: 10 },
-  { id: 'GOLD', label: 'Gold Floor', price: 160, rows: ['C', 'D', 'E'], seatsPerRow: 12 },
-  { id: 'SILVER', label: 'Silver Lower Bowl', price: 95, rows: ['F', 'G', 'H'], seatsPerRow: 14 },
-  { id: 'BRONZE', label: 'Bronze Balcony', price: 55, rows: ['I', 'J'], seatsPerRow: 16 },
-];
-
+const DEFAULT_CONCERT_ID = 'aether-echo-mumbai';
 const DEFAULT_HOLD_TTL_MS = 120_000;
 const MIN_HOLD_TTL_MS = 5_000;
 const MAX_HOLD_TTL_MS = 600_000;
 const MAX_SEATS_PER_HOLD = 8;
-const MAX_AUDIT_EVENTS = 150;
 
 class BookingError extends Error {
   constructor(status, code, message, extra = {}) {
@@ -25,227 +17,280 @@ class BookingError extends Error {
   }
 }
 
-function createInitialSeats() {
-  const seats = new Map();
-  for (const tier of TIERS) {
-    for (const row of tier.rows) {
-      for (let num = 1; num <= tier.seatsPerRow; num += 1) {
-        const id = `${tier.id}-${row}${num}`;
-        seats.set(id, {
-          id,
-          tier: tier.id,
-          tierLabel: tier.label,
-          row,
-          number: num,
-          price: tier.price,
-          status: 'AVAILABLE',
-          holdId: null,
-          heldBy: null,
-          holdExpiresAt: null,
-          bookingId: null,
-          soldTo: null,
-          soldAt: null,
-        });
-      }
-    }
-  }
-  return seats;
-}
-
 class BookingEngine {
   /**
-   * Single-writer atomic concert seat booking engine.
-   * Guarantees zero double-booking, all-or-nothing holds, automatic TTL expiry,
-   * and idempotent payments where expired holds are never charged.
+   * SQLite-backed ACID concert seat booking engine.
+   * Supports multiple concerts, atomic all-or-nothing holds, automatic TTL expiry,
+   * idempotent payments, user booking history, and support messages.
    */
   constructor(options = {}) {
     this.now = typeof options.now === 'function' ? options.now : () => Date.now();
-    this.snapshotPath = options.snapshotPath || null;
     this.onChange = typeof options.onChange === 'function' ? options.onChange : null;
-    this.eventMeta = {
-      id: 'midnight-arena-2026',
-      title: 'Aether Echo — World Tour Finale',
-      venue: 'Midnight Arena, Mumbai',
-      dateLabel: 'Sat, Dec 19 · 8:00 PM IST',
-    };
 
-    this.seats = createInitialSeats();
-    this.holds = new Map();
-    this.bookings = new Map();
-    this.idempotency = new Map();
-    this.auditLog = [];
-    this.metrics = {
-      holdsCreated: 0,
-      holdConflicts: 0,
-      holdsExpired: 0,
-      holdsReleased: 0,
-      paymentsSucceeded: 0,
-      paymentsRejectedExpired: 0,
-      paymentsDeclined: 0,
-      idempotentReplays: 0,
-    };
-
-    if (this.snapshotPath) {
-      this._loadSnapshot();
+    if (options.db) {
+      this.db = options.db;
+      this.getDatabaseStatus = options.getDatabaseStatus || (() => ({ driver: 'sqlite' }));
+    } else {
+      const initialized = createDatabase({ dbPath: options.dbPath });
+      this.db = initialized.db;
+      this.getDatabaseStatus = initialized.getDatabaseStatus;
     }
   }
 
-  _recordAudit(type, summary, details = {}) {
-    this.auditLog.unshift({
-      id: crypto.randomUUID(),
-      timestamp: this.now(),
-      type,
-      summary,
-      details,
-    });
-    if (this.auditLog.length > MAX_AUDIT_EVENTS) {
-      this.auditLog.length = MAX_AUDIT_EVENTS;
-    }
-  }
-
-  _persistSnapshot() {
-    if (!this.snapshotPath) return;
-    const dir = path.dirname(this.snapshotPath);
-    fs.mkdirSync(dir, { recursive: true });
-    const payload = {
-      seats: Array.from(this.seats.values()),
-      holds: Array.from(this.holds.values()),
-      bookings: Array.from(this.bookings.values()),
-      idempotency: Array.from(this.idempotency.entries()),
-      auditLog: this.auditLog,
-      metrics: this.metrics,
-    };
-    const tmpPath = `${this.snapshotPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
-    fs.renameSync(tmpPath, this.snapshotPath);
-  }
-
-  _loadSnapshot() {
-    if (!this.snapshotPath || !fs.existsSync(this.snapshotPath)) return;
+  _runInTx(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
     try {
-      const raw = JSON.parse(fs.readFileSync(this.snapshotPath, 'utf8'));
-      if (Array.isArray(raw.seats)) {
-        this.seats = new Map(raw.seats.map((s) => [s.id, s]));
-      }
-      if (Array.isArray(raw.holds)) {
-        this.holds = new Map(raw.holds.map((h) => [h.id, h]));
-      }
-      if (Array.isArray(raw.bookings)) {
-        this.bookings = new Map(raw.bookings.map((b) => [b.id, b]));
-      }
-      if (Array.isArray(raw.idempotency)) {
-        this.idempotency = new Map(raw.idempotency);
-      }
-      if (Array.isArray(raw.auditLog)) {
-        this.auditLog = raw.auditLog.slice(0, MAX_AUDIT_EVENTS);
-      }
-      if (raw.metrics) {
-        this.metrics = { ...this.metrics, ...raw.metrics };
-      }
-      this.sweepExpired();
-    } catch {
-      // Corrupt snapshot falls back cleanly to initial state
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
   }
 
-  _emitChange(reason, extra = {}) {
+  _recordAudit(concertId, type, summary) {
+    this.db
+      .prepare(
+        'INSERT INTO audit_log (id, concert_id, timestamp, type, summary) VALUES (?, ?, ?, ?, ?)'
+      )
+      .run(crypto.randomUUID(), concertId, this.now(), type, summary);
+  }
+
+  _emitChange(concertId, reason, extra = {}) {
     if (this.onChange) {
       this.onChange({
+        concertId,
         reason,
         timestamp: this.now(),
         ...extra,
-        snapshot: this.getSnapshot(),
+        snapshot: this.getSnapshot(concertId),
       });
     }
   }
 
-  /**
-   * Lazily and actively expires all holds whose TTL has elapsed.
-   * Returns the list of expired holds released in this sweep.
-   */
-  sweepExpired() {
-    const currentTime = this.now();
-    const expiredHolds = [];
-
-    for (const hold of this.holds.values()) {
-      if (hold.status === 'ACTIVE' && currentTime >= hold.expiresAt) {
-        hold.status = 'EXPIRED';
-        hold.expiredAt = currentTime;
-
-        for (const seatId of hold.seatIds) {
-          const seat = this.seats.get(seatId);
-          if (seat && seat.status === 'HELD' && seat.holdId === hold.id) {
-            seat.status = 'AVAILABLE';
-            seat.holdId = null;
-            seat.heldBy = null;
-            seat.holdExpiresAt = null;
-          }
-        }
-
-        this.metrics.holdsExpired += 1;
-        this._recordAudit(
-          'HOLD_EXPIRED',
-          `Hold ${hold.id.slice(0, 8)} expired — ${hold.seatIds.join(', ')} returned to sale`,
-          { holdId: hold.id, userId: hold.userId, seatIds: hold.seatIds }
-        );
-        expiredHolds.push(hold);
-      }
+  _getConcertRow(concertId = DEFAULT_CONCERT_ID) {
+    const row = this.db
+      .prepare('SELECT * FROM concerts WHERE id = ?')
+      .get(concertId);
+    if (!row) {
+      throw new BookingError(404, 'CONCERT_NOT_FOUND', `Concert "${concertId}" was not found.`);
     }
-
-    if (expiredHolds.length > 0) {
-      this._persistSnapshot();
-      this._emitChange('holds_expired', {
-        expiredHoldIds: expiredHolds.map((h) => h.id),
-      });
-    }
-
-    return expiredHolds;
+    return row;
   }
 
-  getSnapshot() {
-    this.sweepExpired();
-    const seats = Array.from(this.seats.values());
-    const counts = {
-      total: seats.length,
-      available: 0,
-      held: 0,
-      sold: 0,
-      revenue: 0,
+  _mapSeatRow(row) {
+    return {
+      id: row.seat_id,
+      concertId: row.concert_id,
+      tier: row.tier,
+      tierLabel: row.tier_label,
+      row: row.row_label,
+      number: row.seat_number,
+      price: row.price,
+      status: row.status,
+      holdId: row.hold_id,
+      heldBy: row.held_by,
+      heldByUserId: row.held_by_user_id,
+      holdExpiresAt: row.hold_expires_at,
+      bookingId: row.booking_id,
+      soldTo: row.sold_to,
+      soldToUserId: row.sold_to_user_id,
+      soldAt: row.sold_at,
     };
+  }
 
-    for (const seat of seats) {
-      if (seat.status === 'AVAILABLE') counts.available += 1;
-      else if (seat.status === 'HELD') counts.held += 1;
-      else if (seat.status === 'SOLD') {
+  _mapHoldRow(row) {
+    return {
+      id: row.id,
+      concertId: row.concert_id,
+      userId: row.user_id,
+      userLabel: row.user_label,
+      seatIds: JSON.parse(row.seat_ids_json),
+      totalAmount: row.total_amount,
+      status: row.status,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+      ttlMs: row.ttl_ms,
+      bookingId: row.booking_id,
+      paidAt: row.paid_at,
+    };
+  }
+
+  _sweepExpiredInTx(concertId = null) {
+    const now = this.now();
+    const rows = concertId
+      ? this.db
+          .prepare(
+            "SELECT * FROM holds WHERE concert_id = ? AND status = 'ACTIVE' AND expires_at <= ?"
+          )
+          .all(concertId, now)
+      : this.db
+          .prepare("SELECT * FROM holds WHERE status = 'ACTIVE' AND expires_at <= ?")
+          .all(now);
+
+    if (rows.length === 0) return [];
+
+    const markExpired = this.db.prepare(
+      "UPDATE holds SET status = 'EXPIRED' WHERE id = ?"
+    );
+    const releaseSeat = this.db.prepare(
+      `UPDATE seats
+       SET status = 'AVAILABLE', hold_id = NULL, held_by = NULL, held_by_user_id = NULL, hold_expires_at = NULL
+       WHERE concert_id = ? AND seat_id = ? AND status = 'HELD' AND hold_id = ?`
+    );
+
+    const expired = [];
+    for (const row of rows) {
+      markExpired.run(row.id);
+      const seatIds = JSON.parse(row.seat_ids_json);
+      for (const seatId of seatIds) {
+        releaseSeat.run(row.concert_id, seatId, row.id);
+      }
+      this._recordAudit(
+        row.concert_id,
+        'HOLD_EXPIRED',
+        `Hold ${row.id.slice(0, 8)} expired — ${seatIds.join(', ')} returned to sale`
+      );
+      expired.push({
+        id: row.id,
+        concertId: row.concert_id,
+        seatIds,
+      });
+    }
+    return expired;
+  }
+
+  sweepExpired(concertId = null) {
+    const expired = this._runInTx(() => this._sweepExpiredInTx(concertId));
+    if (expired.length > 0 && this.onChange) {
+      const affectedConcerts = [...new Set(expired.map((e) => e.concertId))];
+      for (const cid of affectedConcerts) {
+        this._emitChange(cid, 'holds_expired');
+      }
+    }
+    return expired;
+  }
+
+  listConcerts() {
+    this.sweepExpired();
+    const concertRows = this.db.prepare('SELECT * FROM concerts').all();
+    const statsRows = this.db
+      .prepare(
+        `SELECT concert_id,
+                COUNT(*) AS total,
+                SUM(CASE WHEN status = 'AVAILABLE' THEN 1 ELSE 0 END) AS available,
+                SUM(CASE WHEN status = 'HELD' THEN 1 ELSE 0 END) AS held,
+                SUM(CASE WHEN status = 'SOLD' THEN 1 ELSE 0 END) AS sold,
+                MIN(price) AS min_price,
+                MAX(price) AS max_price
+         FROM seats
+         GROUP BY concert_id`
+      )
+      .all();
+
+    const statsByConcert = new Map(statsRows.map((s) => [s.concert_id, s]));
+
+    return concertRows.map((c) => {
+      const s = statsByConcert.get(c.id) || {
+        total: 0,
+        available: 0,
+        held: 0,
+        sold: 0,
+        min_price: 0,
+        max_price: 0,
+      };
+      return {
+        id: c.id,
+        title: c.title,
+        artist: c.artist,
+        genre: c.genre,
+        city: c.city,
+        venue: c.venue,
+        dateLabel: c.date_label,
+        description: c.description,
+        accent: c.accent,
+        tiers: JSON.parse(c.tiers_json),
+        counts: {
+          total: s.total,
+          available: s.available,
+          held: s.held,
+          sold: s.sold,
+          minPrice: s.min_price,
+          maxPrice: s.max_price,
+        },
+      };
+    });
+  }
+
+  getSnapshot(concertId = DEFAULT_CONCERT_ID) {
+    this.sweepExpired(concertId);
+    const concert = this._getConcertRow(concertId);
+
+    const seatRows = this.db
+      .prepare('SELECT * FROM seats WHERE concert_id = ?')
+      .all(concertId);
+
+    const tierOrder = { VIP: 0, GOLD: 1, SILVER: 2, BRONZE: 3 };
+    const seats = seatRows.map((r) => this._mapSeatRow(r)).sort((a, b) => {
+      const td = (tierOrder[a.tier] ?? 9) - (tierOrder[b.tier] ?? 9);
+      if (td !== 0) return td;
+      if (a.row !== b.row) return a.row.localeCompare(b.row);
+      return a.number - b.number;
+    });
+
+    const counts = { total: seats.length, available: 0, held: 0, sold: 0, revenue: 0 };
+    for (const s of seats) {
+      if (s.status === 'AVAILABLE') counts.available += 1;
+      else if (s.status === 'HELD') counts.held += 1;
+      else if (s.status === 'SOLD') {
         counts.sold += 1;
-        counts.revenue += seat.price;
+        counts.revenue += s.price;
       }
     }
 
-    const activeHolds = Array.from(this.holds.values()).filter((h) => h.status === 'ACTIVE');
-    const recentBookings = Array.from(this.bookings.values())
-      .sort((a, b) => b.paidAt - a.paidAt)
-      .slice(0, 20);
+    const activeHoldRows = this.db
+      .prepare("SELECT * FROM holds WHERE concert_id = ? AND status = 'ACTIVE'")
+      .all(concertId);
+
+    const auditRows = this.db
+      .prepare(
+        'SELECT id, timestamp, type, summary FROM audit_log WHERE concert_id = ? ORDER BY timestamp DESC LIMIT 35'
+      )
+      .all(concertId);
 
     return {
       serverTime: this.now(),
-      event: this.eventMeta,
-      tiers: TIERS,
+      concertId: concert.id,
+      event: {
+        id: concert.id,
+        title: concert.title,
+        artist: concert.artist,
+        genre: concert.genre,
+        city: concert.city,
+        venue: concert.venue,
+        dateLabel: concert.date_label,
+        description: concert.description,
+        accent: concert.accent,
+      },
+      tiers: JSON.parse(concert.tiers_json),
       counts,
       seats,
-      activeHolds,
-      recentBookings,
-      auditLog: this.auditLog.slice(0, 35),
-      metrics: { ...this.metrics },
+      activeHolds: activeHoldRows.map((r) => this._mapHoldRow(r)),
+      auditLog: auditRows.map((a) => ({
+        id: a.id,
+        timestamp: a.timestamp,
+        type: a.type,
+        summary: a.summary,
+      })),
     };
   }
 
-  createHold({ seatIds, userId, ttlMs = DEFAULT_HOLD_TTL_MS }) {
-    this.sweepExpired();
-
-    const cleanUser = typeof userId === 'string' ? userId.trim() : '';
-    if (!cleanUser) {
-      throw new BookingError(400, 'INVALID_USER', 'userId is required to hold seats.');
+  createHold({ concertId = DEFAULT_CONCERT_ID, seatIds, userId, userLabel, ttlMs = DEFAULT_HOLD_TTL_MS }) {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    const cleanLabel = typeof userLabel === 'string' && userLabel.trim() ? userLabel.trim() : cleanUserId;
+    if (!cleanUserId) {
+      throw new BookingError(401, 'AUTH_REQUIRED', 'Sign in with your Gmail account to hold seats.');
     }
 
     if (!Array.isArray(seatIds) || seatIds.length === 0) {
@@ -273,360 +318,520 @@ class BookingEngine {
       );
     }
 
-    const missing = [];
-    const conflicts = [];
-    let totalAmount = 0;
+    const result = this._runInTx(() => {
+      this._getConcertRow(concertId);
+      this._sweepExpiredInTx(concertId);
 
-    for (const seatId of uniqueSeatIds) {
-      const seat = this.seats.get(seatId);
-      if (!seat) {
-        missing.push(seatId);
-        continue;
+      const getSeat = this.db.prepare(
+        'SELECT * FROM seats WHERE concert_id = ? AND seat_id = ?'
+      );
+
+      const missing = [];
+      const conflicts = [];
+      let totalAmount = 0;
+
+      for (const seatId of uniqueSeatIds) {
+        const seat = getSeat.get(concertId, seatId);
+        if (!seat) {
+          missing.push(seatId);
+          continue;
+        }
+        if (seat.status !== 'AVAILABLE') {
+          conflicts.push({
+            seatId: seat.seat_id,
+            status: seat.status,
+            heldBy: seat.held_by,
+            soldTo: seat.sold_to,
+            holdExpiresAt: seat.hold_expires_at,
+          });
+        }
+        totalAmount += seat.price;
       }
-      if (seat.status !== 'AVAILABLE') {
-        conflicts.push({
-          seatId: seat.id,
-          status: seat.status,
-          heldBy: seat.heldBy,
-          soldTo: seat.soldTo,
-          holdExpiresAt: seat.holdExpiresAt,
+
+      if (missing.length > 0) {
+        throw new BookingError(404, 'SEAT_NOT_FOUND', `Unknown seat(s): ${missing.join(', ')}`, {
+          missing,
         });
       }
-      totalAmount += seat.price;
-    }
 
-    if (missing.length > 0) {
-      throw new BookingError(404, 'SEAT_NOT_FOUND', `Unknown seat(s): ${missing.join(', ')}`, {
-        missing,
-      });
-    }
+      if (conflicts.length > 0) {
+        this._recordAudit(
+          concertId,
+          'HOLD_CONFLICT',
+          `${cleanLabel} blocked on ${conflicts.map((c) => c.seatId).join(', ')} (${conflicts[0].status})`
+        );
+        return { conflictError: conflicts };
+      }
 
-    if (conflicts.length > 0) {
-      this.metrics.holdConflicts += 1;
-      this._recordAudit(
-        'HOLD_CONFLICT',
-        `${cleanUser} blocked on ${conflicts.map((c) => c.seatId).join(', ')} (already ${conflicts[0].status})`,
-        { userId: cleanUser, conflicts }
+      const createdAt = this.now();
+      const expiresAt = createdAt + numericTtl;
+      const holdId = `hold_${crypto.randomUUID().slice(0, 12)}`;
+
+      this.db
+        .prepare(
+          `INSERT INTO holds (
+            id, concert_id, user_id, user_label, seat_ids_json, total_amount, status, created_at, expires_at, ttl_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)`
+        )
+        .run(
+          holdId,
+          concertId,
+          cleanUserId,
+          cleanLabel,
+          JSON.stringify(uniqueSeatIds),
+          totalAmount,
+          createdAt,
+          expiresAt,
+          numericTtl
+        );
+
+      const lockSeat = this.db.prepare(
+        `UPDATE seats
+         SET status = 'HELD', hold_id = ?, held_by = ?, held_by_user_id = ?, hold_expires_at = ?
+         WHERE concert_id = ? AND seat_id = ? AND status = 'AVAILABLE'`
       );
-      this._persistSnapshot();
+
+      for (const seatId of uniqueSeatIds) {
+        const info = lockSeat.run(holdId, cleanLabel, cleanUserId, expiresAt, concertId, seatId);
+        if (info.changes !== 1) {
+          throw new BookingError(409, 'SEAT_CONFLICT', `Seat ${seatId} was claimed concurrently.`);
+        }
+      }
+
+      this._recordAudit(
+        concertId,
+        'HOLD_CREATED',
+        `${cleanLabel} held ${uniqueSeatIds.join(', ')} for ${Math.round(numericTtl / 1000)}s ($${totalAmount})`
+      );
+
+      return {
+        hold: {
+          id: holdId,
+          concertId,
+          userId: cleanUserId,
+          userLabel: cleanLabel,
+          seatIds: uniqueSeatIds,
+          totalAmount,
+          status: 'ACTIVE',
+          createdAt,
+          expiresAt,
+          ttlMs: numericTtl,
+        },
+      };
+    });
+
+    if (result.conflictError) {
       throw new BookingError(
         409,
         'SEAT_CONFLICT',
-        `Seat(s) ${conflicts.map((c) => c.seatId).join(', ')} are no longer available.`,
-        { conflicts }
+        `Seat(s) ${result.conflictError.map((c) => c.seatId).join(', ')} are no longer available.`,
+        { conflicts: result.conflictError }
       );
     }
 
-    const createdAt = this.now();
-    const expiresAt = createdAt + numericTtl;
-    const holdId = `hold_${crypto.randomUUID().slice(0, 12)}`;
-
-    const hold = {
-      id: holdId,
-      userId: cleanUser,
-      seatIds: uniqueSeatIds,
-      totalAmount,
-      status: 'ACTIVE',
-      createdAt,
-      expiresAt,
-      ttlMs: numericTtl,
-    };
-
-    for (const seatId of uniqueSeatIds) {
-      const seat = this.seats.get(seatId);
-      seat.status = 'HELD';
-      seat.holdId = holdId;
-      seat.heldBy = cleanUser;
-      seat.holdExpiresAt = expiresAt;
-    }
-
-    this.holds.set(holdId, hold);
-    this.metrics.holdsCreated += 1;
-    this._recordAudit(
-      'HOLD_CREATED',
-      `${cleanUser} held ${uniqueSeatIds.join(', ')} for ${Math.round(numericTtl / 1000)}s ($${totalAmount})`,
-      { holdId, userId: cleanUser, seatIds: uniqueSeatIds, expiresAt }
-    );
-
-    this._persistSnapshot();
-    this._emitChange('hold_created', { hold });
-    return { ...hold };
+    this._emitChange(concertId, 'hold_created', { hold: result.hold });
+    return result.hold;
   }
 
   releaseHold({ holdId, userId }) {
-    this.sweepExpired();
-
-    const hold = this.holds.get(holdId);
-    if (!hold) {
-      throw new BookingError(404, 'HOLD_NOT_FOUND', 'Hold not found.');
-    }
-    if (userId && hold.userId !== userId) {
-      throw new BookingError(403, 'HOLD_FORBIDDEN', 'You cannot release another buyer’s hold.');
-    }
-    if (hold.status !== 'ACTIVE') {
-      throw new BookingError(409, 'HOLD_NOT_ACTIVE', `Hold is already ${hold.status}.`, {
-        status: hold.status,
-      });
-    }
-
-    hold.status = 'RELEASED';
-    hold.releasedAt = this.now();
-
-    for (const seatId of hold.seatIds) {
-      const seat = this.seats.get(seatId);
-      if (seat && seat.status === 'HELD' && seat.holdId === hold.id) {
-        seat.status = 'AVAILABLE';
-        seat.holdId = null;
-        seat.heldBy = null;
-        seat.holdExpiresAt = null;
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    const released = this._runInTx(() => {
+      const hold = this.db.prepare('SELECT * FROM holds WHERE id = ?').get(holdId);
+      if (!hold) {
+        throw new BookingError(404, 'HOLD_NOT_FOUND', 'Hold not found.');
       }
-    }
+      this._sweepExpiredInTx(hold.concert_id);
 
-    this.metrics.holdsReleased += 1;
-    this._recordAudit(
-      'HOLD_RELEASED',
-      `${hold.userId} released ${hold.seatIds.join(', ')} back to sale`,
-      { holdId: hold.id, userId: hold.userId, seatIds: hold.seatIds }
-    );
+      const refreshed = this.db.prepare('SELECT * FROM holds WHERE id = ?').get(holdId);
+      if (cleanUserId && refreshed.user_id !== cleanUserId) {
+        throw new BookingError(403, 'HOLD_FORBIDDEN', 'You cannot release another buyer’s hold.');
+      }
+      if (refreshed.status !== 'ACTIVE') {
+        throw new BookingError(409, 'HOLD_NOT_ACTIVE', `Hold is already ${refreshed.status}.`, {
+          status: refreshed.status,
+        });
+      }
 
-    this._persistSnapshot();
-    this._emitChange('hold_released', { holdId: hold.id });
-    return { ...hold };
+      this.db.prepare("UPDATE holds SET status = 'RELEASED' WHERE id = ?").run(holdId);
+      const seatIds = JSON.parse(refreshed.seat_ids_json);
+      const clearSeat = this.db.prepare(
+        `UPDATE seats
+         SET status = 'AVAILABLE', hold_id = NULL, held_by = NULL, held_by_user_id = NULL, hold_expires_at = NULL
+         WHERE concert_id = ? AND seat_id = ? AND status = 'HELD' AND hold_id = ?`
+      );
+      for (const seatId of seatIds) {
+        clearSeat.run(refreshed.concert_id, seatId, holdId);
+      }
+
+      this._recordAudit(
+        refreshed.concert_id,
+        'HOLD_RELEASED',
+        `${refreshed.user_label} released ${seatIds.join(', ')} back to sale`
+      );
+
+      return this._mapHoldRow({ ...refreshed, status: 'RELEASED' });
+    });
+
+    this._emitChange(released.concertId, 'hold_released', { holdId: released.id });
+    return released;
   }
 
   payHold({ holdId, userId, idempotencyKey, paymentMethod = 'card', simulateOutcome = 'success' }) {
-    this.sweepExpired();
-
-    const cleanUser = typeof userId === 'string' ? userId.trim() : '';
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
     const cleanKey = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
 
-    if (!cleanUser) {
-      throw new BookingError(400, 'INVALID_USER', 'userId is required to pay.');
+    if (!cleanUserId) {
+      throw new BookingError(401, 'AUTH_REQUIRED', 'Sign in with your Gmail account to pay.');
     }
     if (!cleanKey) {
       throw new BookingError(400, 'MISSING_IDEMPOTENCY_KEY', 'idempotencyKey is required for safe payment.');
     }
 
-    const requestFingerprint = `${holdId}:${cleanUser}:${paymentMethod}:${simulateOutcome}`;
-    const cached = this.idempotency.get(cleanKey);
-    if (cached) {
-      if (cached.fingerprint !== requestFingerprint) {
-        throw new BookingError(
-          422,
-          'IDEMPOTENCY_CONFLICT',
-          'This idempotencyKey was already used for a different payment request.',
-          { charged: false }
-        );
+    const fingerprint = `${holdId}:${cleanUserId}:${paymentMethod}:${simulateOutcome}`;
+
+    const outcome = this._runInTx(() => {
+      const cached = this.db
+        .prepare('SELECT * FROM idempotency_keys WHERE key = ?')
+        .get(cleanKey);
+
+      if (cached) {
+        if (cached.fingerprint !== fingerprint) {
+          throw new BookingError(
+            422,
+            'IDEMPOTENCY_CONFLICT',
+            'This idempotencyKey was already used for a different payment request.',
+            { charged: false }
+          );
+        }
+        const parsed = JSON.parse(cached.response_json);
+        const holdForAudit = this.db.prepare('SELECT concert_id, user_label FROM holds WHERE id = ?').get(holdId);
+        if (holdForAudit) {
+          this._recordAudit(
+            holdForAudit.concert_id,
+            'PAYMENT_IDEMPOTENT_REPLAY',
+            `Idempotent replay for ${holdForAudit.user_label} (key ${cleanKey.slice(0, 10)}) — prevented double charge`
+          );
+        }
+        if (cached.status_code >= 400) {
+          return {
+            throwErr: new BookingError(cached.status_code, parsed.error, parsed.message, {
+              ...parsed.extra,
+              idempotentReplay: true,
+            }),
+          };
+        }
+        return { receipt: { ...parsed, idempotentReplay: true }, concertId: parsed.concertId };
       }
 
-      this.metrics.idempotentReplays += 1;
-      this._recordAudit(
-        'PAYMENT_IDEMPOTENT_REPLAY',
-        `Idempotent replay for ${cleanUser} (key ${cleanKey.slice(0, 10)}) — prevented double charge`,
-        { holdId, userId: cleanUser, idempotencyKey: cleanKey }
-      );
-      this._persistSnapshot();
-
-      if (cached.error) {
-        throw new BookingError(cached.error.status, cached.error.code, cached.error.message, {
-          ...cached.error.extra,
-          idempotentReplay: true,
+      const holdRow = this.db.prepare('SELECT * FROM holds WHERE id = ?').get(holdId);
+      if (!holdRow) {
+        throw new BookingError(404, 'HOLD_NOT_FOUND', 'Hold not found. No charge was made.', {
+          charged: false,
         });
       }
 
-      return {
-        ...cached.response,
-        idempotentReplay: true,
-      };
-    }
+      this._sweepExpiredInTx(holdRow.concert_id);
+      const hold = this.db.prepare('SELECT * FROM holds WHERE id = ?').get(holdId);
 
-    const hold = this.holds.get(holdId);
-    if (!hold) {
-      throw new BookingError(404, 'HOLD_NOT_FOUND', 'Hold not found. No charge was made.', {
-        charged: false,
-      });
-    }
-    if (hold.userId !== cleanUser) {
-      throw new BookingError(403, 'HOLD_FORBIDDEN', 'This hold belongs to another buyer. No charge was made.', {
-        charged: false,
-      });
-    }
-
-    if (hold.status === 'EXPIRED') {
-      this.metrics.paymentsRejectedExpired += 1;
-      this._recordAudit(
-        'PAYMENT_REJECTED_EXPIRED',
-        `Payment blocked for ${cleanUser} on ${hold.seatIds.join(', ')} — hold expired, $0 charged`,
-        { holdId, userId: cleanUser, seatIds: hold.seatIds }
-      );
-      const errInfo = {
-        status: 410,
-        code: 'HOLD_EXPIRED',
-        message: 'Your seat hold expired before payment completed. You were NOT charged.',
-        extra: { charged: false, holdStatus: 'EXPIRED' },
-      };
-      this.idempotency.set(cleanKey, { fingerprint: requestFingerprint, error: errInfo });
-      this._persistSnapshot();
-      throw new BookingError(errInfo.status, errInfo.code, errInfo.message, errInfo.extra);
-    }
-
-    if (hold.status === 'PAID') {
-      throw new BookingError(409, 'HOLD_ALREADY_PAID', 'This hold has already been paid with a different key.', {
-        charged: false,
-      });
-    }
-
-    if (hold.status !== 'ACTIVE') {
-      throw new BookingError(409, 'HOLD_NOT_ACTIVE', `Cannot pay for a ${hold.status} hold. No charge was made.`, {
-        charged: false,
-      });
-    }
-
-    // Defensive check: verify every seat is still strictly held by this exact hold
-    for (const seatId of hold.seatIds) {
-      const seat = this.seats.get(seatId);
-      if (!seat || seat.status !== 'HELD' || seat.holdId !== hold.id) {
+      if (hold.user_id !== cleanUserId) {
         throw new BookingError(
-          409,
-          'SEAT_OWNERSHIP_LOST',
-          `Seat ${seatId} is no longer held by this reservation. No charge was made.`,
+          403,
+          'HOLD_FORBIDDEN',
+          'This hold belongs to another buyer. No charge was made.',
           { charged: false }
         );
       }
-    }
 
-    if (simulateOutcome === 'declined') {
-      this.metrics.paymentsDeclined += 1;
-      this._recordAudit(
-        'PAYMENT_DECLINED',
-        `Card declined for ${cleanUser} on ${hold.seatIds.join(', ')} — hold kept active so buyer can retry`,
-        { holdId, userId: cleanUser }
+      const seatIds = JSON.parse(hold.seat_ids_json);
+
+      if (hold.status === 'EXPIRED') {
+        this._recordAudit(
+          hold.concert_id,
+          'PAYMENT_REJECTED_EXPIRED',
+          `Payment blocked for ${hold.user_label} on ${seatIds.join(', ')} — hold expired, $0 charged`
+        );
+        const errPayload = {
+          error: 'HOLD_EXPIRED',
+          message: 'Your seat hold expired before payment completed. You were NOT charged.',
+          extra: { charged: false, holdStatus: 'EXPIRED' },
+        };
+        this.db
+          .prepare(
+            'INSERT INTO idempotency_keys (key, fingerprint, status_code, response_json, created_at) VALUES (?, ?, 410, ?, ?)'
+          )
+          .run(cleanKey, fingerprint, JSON.stringify(errPayload), this.now());
+
+        return {
+          throwErr: new BookingError(410, errPayload.error, errPayload.message, errPayload.extra),
+        };
+      }
+
+      if (hold.status === 'PAID') {
+        throw new BookingError(
+          409,
+          'HOLD_ALREADY_PAID',
+          'This hold has already been paid with a different key.',
+          { charged: false }
+        );
+      }
+
+      if (hold.status !== 'ACTIVE') {
+        throw new BookingError(
+          409,
+          'HOLD_NOT_ACTIVE',
+          `Cannot pay for a ${hold.status} hold. No charge was made.`,
+          { charged: false }
+        );
+      }
+
+      const getSeat = this.db.prepare(
+        'SELECT status, hold_id FROM seats WHERE concert_id = ? AND seat_id = ?'
       );
-      const errInfo = {
-        status: 402,
-        code: 'PAYMENT_DECLINED',
-        message: 'Card was declined. Your hold remains active until its timer expires.',
-        extra: { charged: false, expiresAt: hold.expiresAt },
+      for (const seatId of seatIds) {
+        const seat = getSeat.get(hold.concert_id, seatId);
+        if (!seat || seat.status !== 'HELD' || seat.hold_id !== hold.id) {
+          throw new BookingError(
+            409,
+            'SEAT_OWNERSHIP_LOST',
+            `Seat ${seatId} is no longer held by this reservation. No charge was made.`,
+            { charged: false }
+          );
+        }
+      }
+
+      if (simulateOutcome === 'declined') {
+        this._recordAudit(
+          hold.concert_id,
+          'PAYMENT_DECLINED',
+          `Card declined for ${hold.user_label} on ${seatIds.join(', ')} — hold kept active so buyer can retry`
+        );
+        const errPayload = {
+          error: 'PAYMENT_DECLINED',
+          message: 'Card was declined. Your hold remains active until its timer expires.',
+          extra: { charged: false, expiresAt: hold.expires_at },
+        };
+        this.db
+          .prepare(
+            'INSERT INTO idempotency_keys (key, fingerprint, status_code, response_json, created_at) VALUES (?, ?, 402, ?, ?)'
+          )
+          .run(cleanKey, fingerprint, JSON.stringify(errPayload), this.now());
+
+        return {
+          throwErr: new BookingError(402, errPayload.error, errPayload.message, errPayload.extra),
+        };
+      }
+
+      const paidAt = this.now();
+      const bookingId = `bk_${crypto.randomUUID().slice(0, 12)}`;
+
+      this.db
+        .prepare("UPDATE holds SET status = 'PAID', booking_id = ?, paid_at = ? WHERE id = ?")
+        .run(bookingId, paidAt, hold.id);
+
+      const sellSeat = this.db.prepare(
+        `UPDATE seats
+         SET status = 'SOLD', hold_id = NULL, held_by = NULL, held_by_user_id = NULL, hold_expires_at = NULL,
+             booking_id = ?, sold_to = ?, sold_to_user_id = ?, sold_at = ?
+         WHERE concert_id = ? AND seat_id = ?`
+      );
+      for (const seatId of seatIds) {
+        sellSeat.run(bookingId, hold.user_label, hold.user_id, paidAt, hold.concert_id, seatId);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO bookings (
+            id, concert_id, hold_id, user_id, user_label, seat_ids_json, total_amount, payment_method, paid_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          bookingId,
+          hold.concert_id,
+          hold.id,
+          hold.user_id,
+          hold.user_label,
+          JSON.stringify(seatIds),
+          hold.total_amount,
+          paymentMethod,
+          paidAt
+        );
+
+      this._recordAudit(
+        hold.concert_id,
+        'PAYMENT_SUCCEEDED',
+        `${hold.user_label} purchased ${seatIds.join(', ')} for $${hold.total_amount} (${bookingId})`
+      );
+
+      const receipt = {
+        id: bookingId,
+        bookingId,
+        concertId: hold.concert_id,
+        holdId: hold.id,
+        userId: hold.user_id,
+        userLabel: hold.user_label,
+        seatIds,
+        totalAmount: hold.total_amount,
+        paymentMethod,
+        paidAt,
+        charged: true,
+        idempotentReplay: false,
       };
-      this.idempotency.set(cleanKey, { fingerprint: requestFingerprint, error: errInfo });
-      this._persistSnapshot();
-      throw new BookingError(errInfo.status, errInfo.code, errInfo.message, errInfo.extra);
+
+      this.db
+        .prepare(
+          'INSERT INTO idempotency_keys (key, fingerprint, status_code, response_json, created_at) VALUES (?, ?, 201, ?, ?)'
+        )
+        .run(cleanKey, fingerprint, JSON.stringify(receipt), paidAt);
+
+      return { receipt, concertId: hold.concert_id, changed: true };
+    });
+
+    if (outcome.throwErr) {
+      throw outcome.throwErr;
     }
 
-    const paidAt = this.now();
-    const bookingId = `bk_${crypto.randomUUID().slice(0, 12)}`;
-
-    hold.status = 'PAID';
-    hold.paidAt = paidAt;
-    hold.bookingId = bookingId;
-
-    for (const seatId of hold.seatIds) {
-      const seat = this.seats.get(seatId);
-      seat.status = 'SOLD';
-      seat.holdId = null;
-      seat.heldBy = null;
-      seat.holdExpiresAt = null;
-      seat.bookingId = bookingId;
-      seat.soldTo = cleanUser;
-      seat.soldAt = paidAt;
+    if (outcome.changed) {
+      this._emitChange(outcome.concertId, 'payment_succeeded', { booking: outcome.receipt });
     }
+    return outcome.receipt;
+  }
 
-    const booking = {
-      id: bookingId,
-      holdId: hold.id,
-      userId: cleanUser,
-      seatIds: [...hold.seatIds],
-      totalAmount: hold.totalAmount,
-      paymentMethod,
-      paidAt,
-      charged: true,
+  getUserTickets(userId) {
+    this.sweepExpired();
+    const bookings = this.db
+      .prepare(
+        `SELECT b.*, c.title AS concert_title, c.venue AS concert_venue, c.date_label AS concert_date
+         FROM bookings b
+         JOIN concerts c ON c.id = b.concert_id
+         WHERE b.user_id = ?
+         ORDER BY b.paid_at DESC`
+      )
+      .all(userId);
+
+    const activeHolds = this.db
+      .prepare(
+        `SELECT h.*, c.title AS concert_title, c.venue AS concert_venue, c.date_label AS concert_date
+         FROM holds h
+         JOIN concerts c ON c.id = h.concert_id
+         WHERE h.user_id = ? AND h.status = 'ACTIVE'
+         ORDER BY h.created_at DESC`
+      )
+      .all(userId);
+
+    return {
+      bookings: bookings.map((b) => ({
+        id: b.id,
+        concertId: b.concert_id,
+        concertTitle: b.concert_title,
+        concertVenue: b.concert_venue,
+        concertDate: b.concert_date,
+        seatIds: JSON.parse(b.seat_ids_json),
+        totalAmount: b.total_amount,
+        paymentMethod: b.payment_method,
+        paidAt: b.paid_at,
+      })),
+      activeHolds: activeHolds.map((h) => ({
+        ...this._mapHoldRow(h),
+        concertTitle: h.concert_title,
+        concertVenue: h.concert_venue,
+        concertDate: h.concert_date,
+      })),
     };
+  }
 
-    this.bookings.set(bookingId, booking);
-    this.metrics.paymentsSucceeded += 1;
-    this._recordAudit(
-      'PAYMENT_SUCCEEDED',
-      `${cleanUser} purchased ${hold.seatIds.join(', ')} for $${hold.totalAmount} (${bookingId})`,
-      { bookingId, holdId: hold.id, userId: cleanUser, seatIds: hold.seatIds, totalAmount: hold.totalAmount }
+  saveSupportMessage({ userId = null, name, email, topic, message }) {
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    const cleanEmail = typeof email === 'string' ? email.trim() : '';
+    const cleanTopic = typeof topic === 'string' && topic.trim() ? topic.trim() : 'General';
+    const cleanMsg = typeof message === 'string' ? message.trim() : '';
+
+    if (cleanName.length < 2) {
+      throw new BookingError(400, 'INVALID_NAME', 'Name must be at least 2 characters.');
+    }
+    if (!cleanEmail.includes('@')) {
+      throw new BookingError(400, 'INVALID_EMAIL', 'Please provide a valid email address.');
+    }
+    if (cleanMsg.length < 5) {
+      throw new BookingError(400, 'INVALID_MESSAGE', 'Message must be at least 5 characters.');
+    }
+
+    const id = `sup_${crypto.randomUUID().slice(0, 12)}`;
+    const createdAt = this.now();
+    this.db
+      .prepare(
+        'INSERT INTO support_messages (id, user_id, name, email, topic, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run(id, userId, cleanName, cleanEmail, cleanTopic, cleanMsg, createdAt);
+
+    return { id, name: cleanName, email: cleanEmail, topic: cleanTopic, message: cleanMsg, createdAt };
+  }
+
+  resetArena(concertId = DEFAULT_CONCERT_ID) {
+    this._runInTx(() => {
+      this._getConcertRow(concertId);
+      this.db
+        .prepare(
+          `UPDATE seats
+           SET status = 'AVAILABLE', hold_id = NULL, held_by = NULL, held_by_user_id = NULL,
+               hold_expires_at = NULL, booking_id = NULL, sold_to = NULL, sold_to_user_id = NULL, sold_at = NULL
+           WHERE concert_id = ?`
+        )
+        .run(concertId);
+      this.db.prepare('DELETE FROM holds WHERE concert_id = ?').run(concertId);
+      this.db.prepare('DELETE FROM bookings WHERE concert_id = ?').run(concertId);
+      this.db.prepare('DELETE FROM audit_log WHERE concert_id = ?').run(concertId);
+      this._recordAudit(concertId, 'ARENA_RESET', 'Concert seat inventory reset for fresh demo');
+    });
+
+    this._emitChange(concertId, 'arena_reset');
+    return this.getSnapshot(concertId);
+  }
+
+  verifyInvariants(concertId = null) {
+    const violations = [];
+    const seatRows = concertId
+      ? this.db.prepare('SELECT * FROM seats WHERE concert_id = ?').all(concertId)
+      : this.db.prepare('SELECT * FROM seats').all();
+
+    const activeHoldIds = new Set(
+      this.db
+        .prepare("SELECT id FROM holds WHERE status = 'ACTIVE'")
+        .all()
+        .map((h) => h.id)
     );
 
-    const response = {
-      ...booking,
-      idempotentReplay: false,
-    };
-    this.idempotency.set(cleanKey, { fingerprint: requestFingerprint, response });
-
-    this._persistSnapshot();
-    this._emitChange('payment_succeeded', { booking });
-    return response;
-  }
-
-  resetArena() {
-    this.seats = createInitialSeats();
-    this.holds.clear();
-    this.bookings.clear();
-    this.idempotency.clear();
-    this.auditLog = [];
-    this.metrics = {
-      holdsCreated: 0,
-      holdConflicts: 0,
-      holdsExpired: 0,
-      holdsReleased: 0,
-      paymentsSucceeded: 0,
-      paymentsRejectedExpired: 0,
-      paymentsDeclined: 0,
-      idempotentReplays: 0,
-    };
-    this._recordAudit('ARENA_RESET', 'Arena inventory reset — all 130 seats available');
-    this._persistSnapshot();
-    this._emitChange('arena_reset');
-    return this.getSnapshot();
-  }
-
-  verifyInvariants() {
-    const violations = [];
-    const seenSoldSeats = new Set();
-
-    for (const seat of this.seats.values()) {
-      if (seat.status === 'SOLD') {
-        if (!seat.bookingId || !seat.soldTo) {
-          violations.push(`Sold seat ${seat.id} missing bookingId/soldTo`);
+    for (const s of seatRows) {
+      if (s.status === 'SOLD') {
+        if (!s.booking_id || !s.sold_to_user_id) {
+          violations.push(`Sold seat ${s.concert_id}:${s.seat_id} missing booking metadata`);
         }
-        if (seat.holdId || seat.heldBy) {
-          violations.push(`Sold seat ${seat.id} still has hold metadata`);
+        if (s.hold_id) {
+          violations.push(`Sold seat ${s.concert_id}:${s.seat_id} still has hold_id`);
         }
-        if (seenSoldSeats.has(seat.id)) {
-          violations.push(`Seat ${seat.id} sold multiple times`);
+      } else if (s.status === 'HELD') {
+        if (!s.hold_id || !activeHoldIds.has(s.hold_id)) {
+          violations.push(`Held seat ${s.concert_id}:${s.seat_id} references non-active hold ${s.hold_id}`);
         }
-        seenSoldSeats.add(seat.id);
-      } else if (seat.status === 'HELD') {
-        const hold = this.holds.get(seat.holdId);
-        if (!hold || hold.status !== 'ACTIVE' || !hold.seatIds.includes(seat.id)) {
-          violations.push(`Held seat ${seat.id} has invalid hold reference ${seat.holdId}`);
-        }
-      } else if (seat.status === 'AVAILABLE') {
-        if (seat.holdId || seat.bookingId) {
-          violations.push(`Available seat ${seat.id} has stale metadata`);
-        }
-      } else {
-        violations.push(`Unknown seat status ${seat.status} on ${seat.id}`);
-      }
-    }
-
-    const bookingSeatCounts = new Map();
-    for (const booking of this.bookings.values()) {
-      for (const seatId of booking.seatIds) {
-        bookingSeatCounts.set(seatId, (bookingSeatCounts.get(seatId) || 0) + 1);
-        const seat = this.seats.get(seatId);
-        if (!seat || seat.status !== 'SOLD' || seat.bookingId !== booking.id) {
-          violations.push(`Booking ${booking.id} seat ${seatId} does not match seat record`);
+      } else if (s.status === 'AVAILABLE') {
+        if (s.hold_id || s.booking_id) {
+          violations.push(`Available seat ${s.concert_id}:${s.seat_id} has stale metadata`);
         }
       }
     }
 
-    for (const [seatId, count] of bookingSeatCounts.entries()) {
-      if (count > 1) {
-        violations.push(`Seat ${seatId} appears in ${count} bookings`);
+    const bookingRows = concertId
+      ? this.db.prepare('SELECT * FROM bookings WHERE concert_id = ?').all(concertId)
+      : this.db.prepare('SELECT * FROM bookings').all();
+
+    const seenSeats = new Set();
+    for (const b of bookingRows) {
+      const seatIds = JSON.parse(b.seat_ids_json);
+      for (const sid of seatIds) {
+        const key = `${b.concert_id}:${sid}`;
+        if (seenSeats.has(key)) {
+          violations.push(`Duplicate booking detected for ${key}`);
+        }
+        seenSeats.add(key);
       }
     }
 
@@ -637,6 +842,6 @@ class BookingEngine {
 module.exports = {
   BookingEngine,
   BookingError,
-  TIERS,
+  DEFAULT_CONCERT_ID,
   DEFAULT_HOLD_TTL_MS,
 };

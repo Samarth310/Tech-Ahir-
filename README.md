@@ -1,11 +1,11 @@
-# StageLock — Concert Seat Booking Service
+# StageLock — Full-Stack Concert Seat Booking Platform
 
-A high-concurrency concert seat booking service built for correctness under contention: **all-or-nothing atomic seat holds**, **automatic TTL expiration**, **idempotent expiry-safe payments**, **real-time Server-Sent Events (SSE) synchronization**, and an interactive **50-Buyer Concurrency Race Lab**.
+A full-stack, light-theme concert ticket booking web application featuring **Gmail (`@gmail.com`) + password authentication** persisted in **SQLite**, **multi-concert browsing & seat maps**, **My Tickets**, **About Us**, **Support**, **all-or-nothing atomic seat holds**, **automatic TTL expiration**, **idempotent payments**, and **real-time Server-Sent Events (SSE)**.
 
 - **GitHub Repository:** https://github.com/Samarth310/Tech-Ahir-
 - **Live Demo (GitHub Pages):** https://samarth310.github.io/Tech-Ahir-/
 
-> **Note on Live Demo vs Local Server:** GitHub Pages hosts static assets only, so opening the live demo link automatically activates the in-browser atomic booking engine (`public/engine-browser.js`). Running `npm start` locally starts the full Node.js backend (`src/server.js`) with multi-client SSE sync and disk snapshot persistence.
+> **Live Demo vs Local Full-Stack Mode:** GitHub Pages serves static assets only, so opening the live demo URL automatically runs the in-browser demo adapter (`public/engine-browser.js` + `localStorage`). Running `npm start` locally runs the full Node.js + SQLite backend (`data/stagelock.db`) with `scrypt` password hashing, HTTP-only session cookies, and multi-tab SSE sync.
 
 ---
 
@@ -20,56 +20,42 @@ A high-concurrency concert seat booking service built for correctness under cont
 
 ---
 
-## Implemented Core Guarantees
+## Application Pages & Features
 
-| Invariant | How StageLock Enforces It |
-| :--- | :--- |
-| **At most one buyer per seat** | Synchronous atomic check-and-lock in [`BookingEngine.createHold`](src/booking-engine.js); multi-seat requests fail with `409 Conflict` without locking partial seats. |
-| **Holds expire automatically** | Dual mechanism: lazy expiration (`sweepExpired()`) on every read/write plus a `250ms` active sweeper that returns expired seats to `AVAILABLE` and broadcasts updates via SSE. |
-| **Nobody pays for a lost seat** | [`BookingEngine.payHold`](src/booking-engine.js) runs `sweepExpired()` first, checks hold ownership and `ACTIVE` state, and rejects expired holds with `410 Gone` (`charged: false`). |
-| **No double charges on retry** | Every payment requires an `idempotencyKey`; duplicate submissions return the cached receipt (`idempotentReplay: true`) without charging again, and key reuse across different payloads returns `422`. |
-| **Real-time multi-tab sync** | `GET /api/events` streams live `state` snapshots over Server-Sent Events to all connected browsers whenever holds are created, released, expired, or paid. |
+- **Concerts (`#/concerts`):** Browse 4 distinct concerts across Mumbai, Bengaluru, Goa, and New Delhi with search, city filter, pricing range, and live free-seat counts.
+- **Live Seat Map (`#/book/:concertId`):** Interactive tiered venue seat map, `15s` / `45s` / `120s` hold timers, idempotent checkout, decline retry, 50-Buyer Concurrency Race Lab, and live SSE Audit Ledger.
+- **My Tickets (`#/tickets`):** Displays the signed-in Gmail user's active holds and confirmed e-tickets from the database.
+- **About Us (`#/about`):** Architecture guarantees and live database connection status.
+- **Support & FAQ (`#/support`):** FAQs and a live support ticket form saved into the `support_messages` database table.
+- **Sign In / Create Gmail Account (`#/login`):** Validates `@gmail.com` addresses, hashes passwords with per-user random salt using `crypto.scryptSync`, and stores accounts & sessions in SQLite (`users`, `sessions`).
 
 ---
 
-## Project Structure
+## Connecting Your Own External Database Later
 
-```text
-├── src/
-│   ├── booking-engine.js       # Atomic state machine, TTL expiry, idempotent payments, invariant verifier
-│   └── server.js               # Zero-dependency Node.js HTTP + SSE server & static file host
-├── public/
-│   ├── index.html              # Interactive concert arena UI + Concurrency Race Lab
-│   ├── styles.css              # Responsive dark-mode arena styling
-│   ├── app.js                  # Live SSE client with automatic static-demo fallback
-│   └── engine-browser.js       # In-browser atomic engine for GitHub Pages static demo
-├── tests/
-│   └── booking-engine.test.js  # Unit, expiry, idempotency, and 100-request concurrency tests
-├── .github/workflows/
-│   └── deploy-pages.yml        # Automated GitHub Pages deployment workflow
-└── package.json
-```
+By default, the server uses Node's built-in ACID **SQLite** database stored at `./data/stagelock.db`.
+To configure your own external database URL later:
+
+1. Copy `.env.example` to `.env`:
+   ```bash
+   cp .env.example .env
+   ```
+2. Add your database connection URI (`DATABASE_URL=...`) in `.env` and wire the external driver in [src/db.js](src/db.js).
 
 ---
 
 ## Running Locally
 
-**Requirements:** Node.js `>= 20.0.0` (zero external `npm` dependencies required).
+**Requirements:** Node.js `>= 20.0.0` (built-in `node:sqlite`, zero external `npm` dependencies).
 
 ```bash
-# 1. Start the live booking server
+# 1. Start the full-stack server
 npm start
 # Open http://localhost:3000
 
-# 2. Run automated unit & concurrency tests
+# 2. Run automated auth, DB, and concurrency tests
 npm test
 ```
-
-### Features to Try in the UI
-1. **Multi-Buyer Competition:** Switch between `Samarth`, `Alex`, `Priya`, and `Riya` (or open two browser tabs side by side) to watch live hold locks and countdown timers sync in real time.
-2. **Automatic Hold Expiration:** Select `15s (Fast Expiry Demo)`, hold a seat, and let the timer hit `0.0s`—the seat automatically returns to `AVAILABLE`.
-3. **50-Buyer Concurrency Race Lab:** Click **Launch 50-Buyer Race** to fire 50 simultaneous `POST /api/holds` requests against the same seat via `Promise.all` and verify `1 Winner (201)` / `49 Blocked (409)` / `0 Double-Books`.
-4. **Idempotent Payment Safety:** Confirm a booking and click **Test Idempotent Double-Pay (Same Key)** to verify retries return the original receipt with `$0` extra charge, or click **Simulate Decline** to verify failed cards preserve your active hold until expiry.
 
 ---
 
@@ -77,10 +63,18 @@ npm test
 
 | Method & Path | Purpose |
 | :--- | :--- |
-| `GET /api/health` | Server health + `verifyInvariants()` consistency check |
-| `GET /api/state` | Full arena snapshot (`seats`, `counts`, `activeHolds`, `auditLog`, `metrics`) |
-| `GET /api/events` | Server-Sent Events (`text/event-stream`) live state stream |
-| `POST /api/holds` | Atomically hold 1–8 seats (`{ seatIds, userId, ttlMs }`) |
-| `DELETE /api/holds/:holdId` | Release an active hold (`{ userId }`) |
-| `POST /api/payments` | Idempotent checkout (`{ holdId, userId, idempotencyKey, paymentMethod, simulateOutcome }`) |
-| `POST /api/reset` | Reset all 130 seats and metrics for fresh demos |
+| `GET /api/health` | Database status + `verifyInvariants()` check |
+| `POST /api/auth/register` | Register a `@gmail.com` account + salted `scrypt` password |
+| `POST /api/auth/login` | Sign in with Gmail & password (sets `HttpOnly` session cookie) |
+| `POST /api/auth/logout` | End active session |
+| `GET /api/auth/me` | Get currently signed-in user & DB status |
+| `GET /api/concerts` | List all concerts with live seat availability counts |
+| `GET /api/state?concertId=...` | Full concert snapshot (`seats`, `counts`, `activeHolds`, `auditLog`) |
+| `GET /api/events?concertId=...` | SSE live updates stream for a concert |
+| `POST /api/holds` | Atomically hold 1–8 seats (requires Gmail login) |
+| `DELETE /api/holds/:holdId` | Release active hold (requires owner login) |
+| `POST /api/payments` | Idempotent checkout (`410` on expired hold, `$0` charged) |
+| `GET /api/my-tickets` | List signed-in user's bookings & active holds |
+| `POST /api/race` | Run 50-buyer concurrency race test on a seat |
+| `POST /api/support` | Save support inquiry to `support_messages` table |
+| `POST /api/reset` | Reset a concert's demo seats |

@@ -3,22 +3,93 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>StageLock — Concert Seat Booking</title>
+    <title>StageLock — Concert Seat Booking Platform</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
+    <header class="navbar">
+      <div class="nav-inner">
+        <a href="#/concerts" class="brand-link">
+          <span class="brand-badge">STAGELOCK</span>
+          <span class="brand-name">Concert Box Office</span>
+        </a>
+
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="#/concerts" class="nav-link" data-route="concerts">Concerts</a>
+          <a href="#/book/aether-echo-mumbai" class="nav-link" data-route="book">Live Seat Map</a>
+          <a href="#/tickets" class="nav-link" data-route="tickets">My Tickets</a>
+          <a href="#/about" class="nav-link" data-route="about">About Us</a>
+          <a href="#/support" class="nav-link" data-route="support">Support</a>
+        </nav>
+
+        <div class="nav-right">
+          <span id="mode-pill" class="pill pill-live">Connecting...</span>
+          <div id="auth-guest" class="auth-actions">
+            <a href="#/login" class="btn btn-primary btn-sm">Sign In with Gmail</a>
+          </div>
+          <div id="auth-user" class="auth-user hidden">
+            <div class="user-chip">
+              <span id="nav-user-name" class="user-name">User</span>
+              <span id="nav-user-email" class="user-email">user@gmail.com</span>
+            </div>
+            <button type="button" id="logout-btn" class="btn btn-ghost btn-sm">Sign Out</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
     <div class="app-shell">
-      <header class="topbar">
-        <div class="brand-block">
-          <div class="brand-badge">STAGELOCK</div>
+      <div id="toast-banner" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <!-- PAGE 1: CONCERTS DIRECTORY -->
+      <section id="page-concerts" class="page-section">
+        <div class="hero-card">
           <div>
-            <h1 id="event-title">Aether Echo — World Tour Finale</h1>
-            <p id="event-subtitle" class="subtitle">Midnight Arena, Mumbai · Sat, Dec 19 · 8:00 PM IST</p>
+            <span class="kicker">LIVE CONCERT TICKETING · ATOMIC SEAT LOCKS</span>
+            <h1>Book Live Concerts Without Double-Selling or Checkout Risk</h1>
+            <p class="hero-copy">
+              Browse upcoming shows across Mumbai, Bengaluru, Goa, and New Delhi. Sign in with your
+              <strong>@gmail.com</strong> account to lock seats exclusively while you pay—if a hold
+              expires, seats return on sale automatically and you are never charged.
+            </p>
+          </div>
+          <div class="hero-actions">
+            <a href="#/book/aether-echo-mumbai" class="btn btn-primary">Explore Live Seat Map</a>
+            <a href="#/about" class="btn btn-ghost">How It Works</a>
           </div>
         </div>
 
-        <div class="status-pills">
-          <span id="mode-pill" class="pill pill-live">Connecting...</span>
+        <div class="filter-bar">
+          <input
+            id="concert-search"
+            type="search"
+            placeholder="Search concerts, artists, or cities..."
+            aria-label="Search concerts"
+          />
+          <select id="city-filter" aria-label="Filter by city">
+            <option value="ALL">All Cities</option>
+            <option value="Mumbai">Mumbai</option>
+            <option value="Bengaluru">Bengaluru</option>
+            <option value="Goa">Goa</option>
+            <option value="New Delhi">New Delhi</option>
+          </select>
+        </div>
+
+        <div id="concerts-grid" class="concerts-grid"></div>
+      </section>
+
+      <!-- PAGE 2: LIVE SEAT MAP ARENA -->
+      <section id="page-book" class="page-section hidden">
+        <div class="arena-header-card">
+          <div>
+            <div class="arena-breadcrumb">
+              <a href="#/concerts">← All Concerts</a>
+              <span id="concert-genre-tag" class="tag">Synth Pop</span>
+            </div>
+            <h1 id="event-title">Aether Echo — World Tour Finale</h1>
+            <p id="event-subtitle" class="subtitle">Midnight Arena, Mumbai · Sat, Dec 19 · 8:00 PM IST</p>
+          </div>
+
           <div class="stat-group">
             <div class="stat-chip">
               <span class="stat-label">Available</span>
@@ -38,176 +109,357 @@
             </div>
           </div>
         </div>
-      </header>
 
-      <section class="control-bar">
-        <div class="control-group">
-          <span class="control-label">Active Buyer</span>
-          <div class="buyer-pills" id="buyer-pills">
-            <button type="button" class="buyer-btn active" data-buyer="Samarth">Samarth</button>
-            <button type="button" class="buyer-btn" data-buyer="Alex">Alex</button>
-            <button type="button" class="buyer-btn" data-buyer="Priya">Priya</button>
-            <button type="button" class="buyer-btn" data-buyer="Riya">Riya</button>
+        <div class="control-bar">
+          <div class="control-group">
+            <span class="control-label">Switch Concert</span>
+            <select id="arena-concert-select" aria-label="Switch concert"></select>
+            <span id="auth-warning-pill" class="pill-warn hidden">
+              Sign in with Gmail to lock &amp; buy seats — <a href="#/login">Sign In</a>
+            </span>
           </div>
-          <input
-            id="custom-buyer-input"
-            type="text"
-            maxlength="24"
-            placeholder="Custom buyer..."
-            aria-label="Custom buyer name"
-          />
+
+          <div class="control-group">
+            <span class="control-label">Hold TTL</span>
+            <select id="ttl-select" aria-label="Hold duration">
+              <option value="15000" selected>15s (Fast Expiry Demo)</option>
+              <option value="45000">45s (Quick Checkout)</option>
+              <option value="120000">120s (Standard 2m)</option>
+            </select>
+            <button type="button" id="reset-btn" class="btn btn-ghost">Reset Show Seats</button>
+          </div>
         </div>
 
-        <div class="control-group">
-          <span class="control-label">Hold TTL</span>
-          <select id="ttl-select" aria-label="Hold duration">
-            <option value="15000" selected>15s (Fast Expiry Demo)</option>
-            <option value="45000">45s (Quick Checkout)</option>
-            <option value="120000">120s (Standard 2m)</option>
-          </select>
-          <button type="button" id="reset-btn" class="btn btn-ghost">Reset Arena</button>
+        <div class="workspace-grid">
+          <section class="arena-panel">
+            <div class="stage-wrap">
+              <div class="stage-arc">MAIN STAGE · 360° SOUND</div>
+            </div>
+
+            <div class="legend-row">
+              <span class="legend-item"><i class="dot dot-available"></i> Available</span>
+              <span class="legend-item"><i class="dot dot-selected"></i> Selected</span>
+              <span class="legend-item"><i class="dot dot-yours"></i> Held by You</span>
+              <span class="legend-item"><i class="dot dot-other"></i> Held by Others</span>
+              <span class="legend-item"><i class="dot dot-sold"></i> Sold</span>
+            </div>
+
+            <div id="seat-map" class="seat-map" aria-label="Interactive concert seat map"></div>
+          </section>
+
+          <aside class="sidebar">
+            <div class="card">
+              <div class="card-header">
+                <h2>Reservation &amp; Checkout</h2>
+                <span id="buyer-tag" class="tag">Not Signed In</span>
+              </div>
+
+              <div id="selection-view">
+                <p class="muted" id="selection-empty">
+                  Click any available seats on the map (up to 8) to hold them exclusively while you pay.
+                </p>
+                <div id="selection-list" class="seat-chip-list"></div>
+                <div id="selection-summary" class="summary-row hidden">
+                  <span>Total</span>
+                  <strong id="selection-total">$0</strong>
+                </div>
+                <button type="button" id="hold-btn" class="btn btn-primary full-width" disabled>
+                  Hold Selected Seats
+                </button>
+              </div>
+
+              <div id="active-hold-view" class="hidden">
+                <div class="hold-banner">
+                  <div>
+                    <span class="hold-kicker">EXCLUSIVE HOLD ACTIVE</span>
+                    <div id="hold-seats-label" class="hold-seats"></div>
+                  </div>
+                  <div class="countdown-box">
+                    <span id="hold-countdown" class="countdown-value">15.0s</span>
+                  </div>
+                </div>
+
+                <div class="progress-track">
+                  <div id="hold-progress-bar" class="progress-fill"></div>
+                </div>
+
+                <div class="summary-row">
+                  <span>Amount Due</span>
+                  <strong id="hold-total">$0</strong>
+                </div>
+
+                <div class="payment-options">
+                  <label class="control-label" for="payment-method">Payment Method</label>
+                  <select id="payment-method">
+                    <option value="card">Visa •••• 4242</option>
+                    <option value="upi">UPI Instant</option>
+                    <option value="wallet">Concert Wallet</option>
+                  </select>
+                </div>
+
+                <div class="action-stack">
+                  <button type="button" id="pay-btn" class="btn btn-emerald full-width">
+                    Pay &amp; Confirm Booking
+                  </button>
+                  <div class="action-row">
+                    <button type="button" id="decline-btn" class="btn btn-ghost">Simulate Decline</button>
+                    <button type="button" id="release-btn" class="btn btn-danger-ghost">Release Hold</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="receipt-view" class="receipt-box hidden">
+                <div class="receipt-badge">BOOKING CONFIRMED</div>
+                <h3 id="receipt-id"></h3>
+                <p id="receipt-details" class="muted"></p>
+                <button type="button" id="idempotent-retry-btn" class="btn btn-ghost full-width">
+                  Test Idempotent Double-Pay (Same Key)
+                </button>
+                <button type="button" id="new-booking-btn" class="btn btn-primary full-width">
+                  Book More Seats
+                </button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>Concurrency Race Lab</h2>
+                <span class="tag tag-accent">50 Buyers vs 1 Seat</span>
+              </div>
+              <p class="muted">
+                Simulate 50 fans requesting the same seat at once (requires Gmail sign-in). Only 1 wins; 49
+                receive <code>409 Conflict</code>.
+              </p>
+              <div class="race-controls">
+                <select id="race-seat-select" aria-label="Target seat for race simulation">
+                  <option value="AUTO">Auto-pick Best Available Seat</option>
+                </select>
+                <button type="button" id="race-btn" class="btn btn-amber full-width">
+                  Launch 50-Buyer Race
+                </button>
+              </div>
+              <div id="race-results" class="race-results hidden">
+                <div class="race-metric">
+                  <span>Seat</span>
+                  <strong id="race-target-seat">-</strong>
+                </div>
+                <div class="race-metric">
+                  <span>Winner (201)</span>
+                  <strong id="race-winner" class="text-emerald">-</strong>
+                </div>
+                <div class="race-metric">
+                  <span>Blocked (409)</span>
+                  <strong id="race-blocked" class="text-amber">-</strong>
+                </div>
+                <div class="race-metric">
+                  <span>Double-Books</span>
+                  <strong id="race-double" class="text-emerald">0</strong>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>Live Audit Ledger</h2>
+                <span id="invariant-badge" class="tag tag-emerald">Invariants OK</span>
+              </div>
+              <ul id="audit-feed" class="audit-feed"></ul>
+            </div>
+          </aside>
         </div>
       </section>
 
-      <div id="toast-banner" class="toast hidden" role="status" aria-live="polite"></div>
-
-      <main class="workspace-grid">
-        <section class="arena-panel">
-          <div class="stage-wrap">
-            <div class="stage-arc">MAIN STAGE · 360° SOUND</div>
+      <!-- PAGE 3: MY TICKETS -->
+      <section id="page-tickets" class="page-section hidden">
+        <div class="page-header">
+          <div>
+            <h1>My Tickets &amp; Active Holds</h1>
+            <p class="subtitle">Stored securely in your StageLock account database.</p>
           </div>
+          <a href="#/concerts" class="btn btn-primary">Browse Concerts</a>
+        </div>
 
-          <div class="legend-row">
-            <span class="legend-item"><i class="dot dot-available"></i> Available</span>
-            <span class="legend-item"><i class="dot dot-selected"></i> Selected</span>
-            <span class="legend-item"><i class="dot dot-yours"></i> Held by You</span>
-            <span class="legend-item"><i class="dot dot-other"></i> Held by Others</span>
-            <span class="legend-item"><i class="dot dot-sold"></i> Sold</span>
-          </div>
+        <div id="tickets-auth-required" class="card empty-state hidden">
+          <h2>Sign in to view your tickets</h2>
+          <p class="muted">
+            Log in or create an account with your <strong>@gmail.com</strong> email and password to see
+            your confirmed concert passes and active seat holds.
+          </p>
+          <a href="#/login" class="btn btn-primary">Sign In with Gmail</a>
+        </div>
 
-          <div id="seat-map" class="seat-map" aria-label="Interactive concert seat map"></div>
-        </section>
-
-        <aside class="sidebar">
+        <div id="tickets-content" class="tickets-stack hidden">
           <div class="card">
             <div class="card-header">
-              <h2>Reservation &amp; Checkout</h2>
-              <span id="buyer-tag" class="tag">Buyer: Samarth</span>
+              <h2>Active Holds</h2>
+              <span class="tag tag-accent">Expiring Locks</span>
             </div>
-
-            <div id="selection-view">
-              <p class="muted" id="selection-empty">
-                Click any available seats on the map (up to 8) to lock them exclusively while you pay.
-              </p>
-              <div id="selection-list" class="seat-chip-list"></div>
-              <div id="selection-summary" class="summary-row hidden">
-                <span>Total</span>
-                <strong id="selection-total">$0</strong>
-              </div>
-              <button type="button" id="hold-btn" class="btn btn-primary full-width" disabled>
-                Hold Selected Seats
-              </button>
-            </div>
-
-            <div id="active-hold-view" class="hidden">
-              <div class="hold-banner">
-                <div>
-                  <span class="hold-kicker">EXCLUSIVE HOLD ACTIVE</span>
-                  <div id="hold-seats-label" class="hold-seats"></div>
-                </div>
-                <div class="countdown-box">
-                  <span id="hold-countdown" class="countdown-value">15.0s</span>
-                </div>
-              </div>
-
-              <div class="progress-track">
-                <div id="hold-progress-bar" class="progress-fill"></div>
-              </div>
-
-              <div class="summary-row">
-                <span>Amount Due</span>
-                <strong id="hold-total">$0</strong>
-              </div>
-
-              <div class="payment-options">
-                <label class="control-label" for="payment-method">Payment Method</label>
-                <select id="payment-method">
-                  <option value="card">Visa •••• 4242</option>
-                  <option value="upi">UPI Instant</option>
-                  <option value="wallet">Concert Wallet</option>
-                </select>
-              </div>
-
-              <div class="action-stack">
-                <button type="button" id="pay-btn" class="btn btn-emerald full-width">
-                  Pay &amp; Confirm Booking
-                </button>
-                <div class="action-row">
-                  <button type="button" id="decline-btn" class="btn btn-ghost">Simulate Decline</button>
-                  <button type="button" id="release-btn" class="btn btn-danger-ghost">Release Hold</button>
-                </div>
-              </div>
-            </div>
-
-            <div id="receipt-view" class="receipt-box hidden">
-              <div class="receipt-badge">BOOKING CONFIRMED</div>
-              <h3 id="receipt-id"></h3>
-              <p id="receipt-details" class="muted"></p>
-              <button type="button" id="idempotent-retry-btn" class="btn btn-ghost full-width">
-                Test Idempotent Double-Pay (Same Key)
-              </button>
-              <button type="button" id="new-booking-btn" class="btn btn-primary full-width">
-                Book More Seats
-              </button>
-            </div>
+            <div id="my-holds-list" class="tickets-grid"></div>
           </div>
 
           <div class="card">
             <div class="card-header">
-              <h2>Concurrency Race Lab</h2>
-              <span class="tag tag-accent">Atomic Lock Test</span>
+              <h2>Confirmed E-Tickets</h2>
+              <span class="tag tag-emerald">Verified Passes</span>
             </div>
+            <div id="my-bookings-list" class="tickets-grid"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 4: ABOUT US -->
+      <section id="page-about" class="page-section hidden">
+        <div class="page-header">
+          <div>
+            <h1>About StageLock</h1>
+            <p class="subtitle">Fair, high-concurrency concert ticketing engineered from first principles.</p>
+          </div>
+        </div>
+
+        <div class="info-grid">
+          <div class="card">
+            <h2>Why We Built StageLock</h2>
             <p class="muted">
-              Simulate 50 fans clicking the exact same seat at the exact same millisecond. Only 1 can win;
-              49 get <code>409 Conflict</code>.
+              Popular concerts draw tens or hundreds of thousands of fans in the exact same minute.
+              Traditional booking apps suffer from race conditions—two fans checking out the same VIP
+              seat, or payment gateways charging buyers whose reservation timed out.
             </p>
-            <div class="race-controls">
-              <select id="race-seat-select" aria-label="Target seat for race simulation">
-                <option value="AUTO">Auto-pick Best Available Seat</option>
-              </select>
-              <button type="button" id="race-btn" class="btn btn-amber full-width">
-                Launch 50-Buyer Race
-              </button>
+            <p class="muted">
+              StageLock enforces strict transactional ownership: seats are locked atomically, timers
+              auto-expire back to inventory, and every checkout is idempotent.
+            </p>
+          </div>
+
+          <div class="card">
+            <h2>Core Engineering Guarantees</h2>
+            <ul class="feature-list">
+              <li><strong>Zero Double-Selling:</strong> Atomic all-or-nothing multi-seat locks inside ACID database transactions.</li>
+              <li><strong>Self-Expiring Holds:</strong> Both lazy checks on read/write and a 250ms background sweeper release unpaid holds automatically.</li>
+              <li><strong>Zero Unfair Charges:</strong> Expired holds are rejected (`410 Gone`) before payment capture; retries use `idempotencyKey`.</li>
+              <li><strong>Real-Time Sync:</strong> Live seat availability streamed via Server-Sent Events (SSE).</li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <h2>Database &amp; Auth Architecture</h2>
+            <p class="muted">
+              User accounts (`@gmail.com` + salted `scrypt` password hashes), session tokens, multi-concert
+              inventories, holds, bookings, and support tickets are persisted in SQLite (`data/stagelock.db`),
+              with `.env` (`DATABASE_URL`) ready for external Postgres/cloud database connections.
+            </p>
+            <div id="db-status-box" class="db-pill-box">Loading database info...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 5: SUPPORT & FAQ -->
+      <section id="page-support" class="page-section hidden">
+        <div class="page-header">
+          <div>
+            <h1>Support &amp; FAQ</h1>
+            <p class="subtitle">Answers about seat holds, refunds, and direct help saved to our database.</p>
+          </div>
+        </div>
+
+        <div class="support-grid">
+          <div class="card">
+            <h2>Frequently Asked Questions</h2>
+            <div class="faq-item">
+              <h3>What happens if my hold timer runs out during checkout?</h3>
+              <p class="muted">
+                Your seats immediately return to sale for other fans, and payment is rejected (`410 Gone`)
+                with $0 charged.
+              </p>
             </div>
-            <div id="race-results" class="race-results hidden">
-              <div class="race-metric">
-                <span>Seat</span>
-                <strong id="race-target-seat">-</strong>
-              </div>
-              <div class="race-metric">
-                <span>Winner (201)</span>
-                <strong id="race-winner" class="text-emerald">-</strong>
-              </div>
-              <div class="race-metric">
-                <span>Blocked (409)</span>
-                <strong id="race-blocked" class="text-amber">-</strong>
-              </div>
-              <div class="race-metric">
-                <span>Double-Books</span>
-                <strong id="race-double" class="text-emerald">0</strong>
-              </div>
+            <div class="faq-item">
+              <h3>What if my card is declined?</h3>
+              <p class="muted">
+                We do not cancel your hold on a card decline—you keep your remaining hold seconds to retry
+                with another payment method.
+              </p>
+            </div>
+            <div class="faq-item">
+              <h3>Why do I need a @gmail.com account?</h3>
+              <p class="muted">
+                Binding holds and tickets to an authenticated Gmail account prevents anonymous hoarding and
+                lets you access your e-tickets anytime from My Tickets.
+              </p>
             </div>
           </div>
 
           <div class="card">
-            <div class="card-header">
-              <h2>Live Audit Ledger</h2>
-              <span id="invariant-badge" class="tag tag-emerald">Invariants OK</span>
-            </div>
-            <ul id="audit-feed" class="audit-feed"></ul>
+            <h2>Contact Support</h2>
+            <form id="support-form" class="auth-form">
+              <label>
+                <span>Your Name</span>
+                <input id="support-name" type="text" required minlength="2" placeholder="Samarth Patel" />
+              </label>
+              <label>
+                <span>Email Address</span>
+                <input id="support-email" type="email" required placeholder="you@gmail.com" />
+              </label>
+              <label>
+                <span>Topic</span>
+                <select id="support-topic">
+                  <option value="Seat Hold & Payment">Seat Hold &amp; Payment</option>
+                  <option value="Account & Login">Account &amp; Login</option>
+                  <option value="Group & VIP Inquiries">Group &amp; VIP Inquiries</option>
+                  <option value="Other">Other</option>
+                </select>
+              </label>
+              <label>
+                <span>Message</span>
+                <textarea id="support-message" rows="4" required minlength="5" placeholder="Describe how we can help..."></textarea>
+              </label>
+              <button type="submit" class="btn btn-primary full-width">Submit Support Ticket</button>
+            </form>
           </div>
-        </aside>
-      </main>
+        </div>
+      </section>
+
+      <!-- PAGE 6: LOGIN / REGISTER (GMAIL) -->
+      <section id="page-login" class="page-section hidden">
+        <div class="auth-card-wrap">
+          <div class="card auth-card">
+            <div class="auth-tabs">
+              <button type="button" id="tab-signin" class="auth-tab active">Sign In</button>
+              <button type="button" id="tab-register" class="auth-tab">Create Gmail Account</button>
+            </div>
+
+            <form id="signin-form" class="auth-form">
+              <h2>Welcome Back</h2>
+              <p class="muted">Sign in with your registered <strong>@gmail.com</strong> account and password.</p>
+              <label>
+                <span>Gmail Address</span>
+                <input id="login-email" type="email" required placeholder="yourname@gmail.com" />
+              </label>
+              <label>
+                <span>Password</span>
+                <input id="login-password" type="password" required minlength="6" placeholder="Enter your password" />
+              </label>
+              <button type="submit" class="btn btn-primary full-width">Sign In</button>
+            </form>
+
+            <form id="register-form" class="auth-form hidden">
+              <h2>Create Your Account</h2>
+              <p class="muted">Your Gmail account and hashed password are stored securely in the database.</p>
+              <label>
+                <span>Full Name</span>
+                <input id="reg-name" type="text" required minlength="2" placeholder="Samarth Patel" />
+              </label>
+              <label>
+                <span>Gmail Address</span>
+                <input id="reg-email" type="email" required placeholder="yourname@gmail.com" />
+              </label>
+              <label>
+                <span>Password (min 6 characters)</span>
+                <input id="reg-password" type="password" required minlength="6" placeholder="Create a strong password" />
+              </label>
+              <button type="submit" class="btn btn-emerald full-width">Create Account &amp; Sign In</button>
+            </form>
+          </div>
+        </div>
+      </section>
     </div>
 
     <script src="engine-browser.js"></script>
